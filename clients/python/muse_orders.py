@@ -6,6 +6,33 @@ import re
 import httpx
 
 
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("invalid_receipt")
+    return fields
+
+
+def _consistent(data):
+    state, accepted, reason = data.get("state"), data.get("accepted"), data.get("reason_code")
+    if "accepted" not in data or not isinstance(reason, str):
+        return False
+    if accepted is True:
+        Orders._id(data.get("provider_job_id"))
+        return ((state in ("running", "collecting", "succeeded") and reason == "")
+                or (state == "collection_failed" and reason == "collection_failed")
+                or (state == "failed" and reason == "provider_failed"))
+    if "provider_job_id" in data:
+        return False
+    if accepted is None:
+        return ((state == "queued" and reason == "")
+                or (state == "acceptance_unknown" and reason == "submission_unknown"))
+    return accepted is False and (
+        (state == "cancelled" and reason == "revoked")
+        or (state == "failed" and reason in ("provider_rejected", "moderation", "rate_limited",
+                                             "authorization_required", "entitlement_exhausted")))
+
+
 class Orders:
     def __init__(self, client: httpx.Client, media: str):
         if media not in ("image", "video"):
@@ -21,11 +48,12 @@ class Orders:
 
     def _receipt(self, response, expected=None):
         response.raise_for_status()
-        data = response.json()
-        if (not isinstance(data, dict) or data.get("schema_version") != 1
+        data = response.json(object_pairs_hook=_unique_fields)
+        if (response.status_code != 200 or not isinstance(data, dict)
+                or type(data.get("schema_version")) is not int or data["schema_version"] != 1
                 or data.get("media") != self.media
                 or (expected and data.get("call_id") != expected)
-                or "accepted" not in data or not any(data["accepted"] is x for x in (True, False, None))):
+                or not _consistent(data)):
             raise ValueError("invalid_receipt")
         self._id(data.get("call_id"))
         return data
@@ -45,7 +73,11 @@ class Orders:
             return self.by_key(key, expected=body)
         if response.status_code in (408, 500, 502, 504):
             return self.by_key(key, expected=body)
-        return self._receipt(response)
+        try:
+            return self._receipt(response)
+        except ValueError:
+            # An unreadable success response may follow a committed order.
+            return self.by_key(key, expected=body)
 
     def by_key(self, key, *, expected=None):
         headers = {"X-Muse-Expected-Intent": json.dumps(expected)} if expected else {}
@@ -64,7 +96,8 @@ class Orders:
         response.raise_for_status()
         h, data = response.headers, response.content
         allowed = {"image/png", "image/jpeg", "image/webp"} if self.media == "image" else {"video/mp4"}
-        if (not data or h.get("X-Schema-Version") != "1" or h.get("X-Call-ID") != call_id
+        if (response.status_code != 200 or "Content-Range" in h or not data
+                or h.get("X-Schema-Version") != "1" or h.get("X-Call-ID") != call_id
                 or h.get("X-Output-Index") != str(slot) or h.get("Content-Type") not in allowed
                 or h.get("Content-Length") != str(len(data))
                 or h.get("X-Content-SHA256") != sha256(data).hexdigest()):
