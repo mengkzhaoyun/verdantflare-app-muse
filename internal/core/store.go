@@ -91,6 +91,9 @@ func (r Request) check() error {
 func hash(b []byte) string            { sum := sha256.Sum256(b); return hex.EncodeToString(sum[:]) }
 func (r Request) fingerprint() string { b, _ := json.Marshal(r); return hash(b) }
 
+// Matches confirms a lost response belongs to the complete original intent.
+func (c Call) Matches(r Request) bool { return c.fingerprint == r.fingerprint() }
+
 const schema = `
 CREATE TABLE IF NOT EXISTS accounts(org TEXT PRIMARY KEY,account TEXT UNIQUE NOT NULL);
 CREATE TABLE IF NOT EXISTS grants(

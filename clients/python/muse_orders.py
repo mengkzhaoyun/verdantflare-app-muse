@@ -1,0 +1,72 @@
+"""Muse private channel client. The host supplies a scoped HTTP client."""
+from hashlib import sha256
+import json
+import re
+
+import httpx
+
+
+class Orders:
+    def __init__(self, client: httpx.Client, media: str):
+        if media not in ("image", "video"):
+            raise ValueError("invalid_media")
+        self.client = client
+        self.media = media
+
+    @staticmethod
+    def _id(value):
+        if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,191}", value):
+            raise ValueError("invalid_identifier")
+        return value
+
+    def _receipt(self, response, expected=None):
+        response.raise_for_status()
+        data = response.json()
+        if (not isinstance(data, dict) or data.get("schema_version") != 1
+                or data.get("media") != self.media
+                or (expected and data.get("call_id") != expected)
+                or "accepted" not in data or not any(data["accepted"] is x for x in (True, False, None))):
+            raise ValueError("invalid_receipt")
+        self._id(data.get("call_id"))
+        return data
+
+    def submit(self, *, task, key, account, model, operation, parameters):
+        # Order identifiers and digest only. The domain retains the original request.
+        payload = json.dumps(parameters, sort_keys=True, separators=(",", ":"),
+                             ensure_ascii=False, allow_nan=False).encode()
+        body = dict(schema_version=1, domain_task_id=self._id(task),
+                    idempotency_key=self._id(key), channel_account_id=self._id(account),
+                    model_id=self._id(model), operation=self._id(operation),
+                    input_sha256=sha256(payload).hexdigest())
+        # A missing reply never authorizes a second POST.
+        try:
+            response = self.client.post("/v1/calls", json=body, follow_redirects=False)
+        except httpx.TransportError:
+            return self.by_key(key, expected=body)
+        if response.status_code in (408, 500, 502, 504):
+            return self.by_key(key, expected=body)
+        return self._receipt(response)
+
+    def by_key(self, key, *, expected=None):
+        headers = {"X-Muse-Expected-Intent": json.dumps(expected)} if expected else {}
+        return self._receipt(self.client.get("/v1/calls/by-idempotency/" + self._id(key),
+                                             headers=headers, follow_redirects=False))
+
+    def status(self, call_id):
+        return self._receipt(self.client.get("/v1/calls/" + self._id(call_id),
+                                             follow_redirects=False), call_id)
+
+    def result(self, call_id, slot=0):
+        if type(slot) is not int or slot < 0:
+            raise ValueError("invalid_output_index")
+        response = self.client.get("/v1/calls/" + self._id(call_id) + "/result",
+                                   params={"output_index": slot}, follow_redirects=False)
+        response.raise_for_status()
+        h, data = response.headers, response.content
+        allowed = {"image/png", "image/jpeg", "image/webp"} if self.media == "image" else {"video/mp4"}
+        if (not data or h.get("X-Schema-Version") != "1" or h.get("X-Call-ID") != call_id
+                or h.get("X-Output-Index") != str(slot) or h.get("Content-Type") not in allowed
+                or h.get("Content-Length") != str(len(data))
+                or h.get("X-Content-SHA256") != sha256(data).hexdigest()):
+            raise ValueError("invalid_original")
+        return data
