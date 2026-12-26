@@ -47,6 +47,17 @@ jobs:
           git diff --exit-code
           git archive --format=tar.gz --prefix="$NAME/" -o "$NAME.tar.gz" HEAD VERSION go.mod go.sum internal clients/python
           sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+      - name: Check extracted package without workspace dependencies
+        env:
+          NAME: ${{ steps.package.outputs.name }}
+          GOWORK: 'off'
+          GOPROXY: 'off'
+        run: |
+          sha256sum --check "$NAME.tar.gz.sha256"
+          tar -xzf "$NAME.tar.gz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/$NAME"
+          go test -mod=readonly -count=1 ./...
+          python -E -B -m unittest discover -s clients/python -v
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.package.outputs.name }}
