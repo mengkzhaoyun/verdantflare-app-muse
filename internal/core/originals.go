@@ -84,6 +84,9 @@ func (s *Store) Manifest(ctx context.Context, b Binding, job string, list []Orig
 
 func (s *Store) CollectionFailed(ctx context.Context, b Binding, job string) error {
 	return s.change(ctx, b, func(tx *sql.Tx, c Call) error {
+		if err := authorized(tx, b.Scope, c); err != nil {
+			return err
+		}
 		if c.Job != job || job == "" {
 			return ErrConflict
 		}

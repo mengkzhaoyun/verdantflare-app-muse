@@ -68,7 +68,9 @@ func TestProcessLoss(t *testing.T) {
 			if active[0].State != Collecting || active[0].Job != "fixture" {
 				t.Fatal(active)
 			}
-			b := Binding{r.Scope, active[0].ID, r.Account, r.Media}
+			c, err := s.Get(ctx, r.Scope, active[0].ID)
+			must(t, err)
+			b := c.Binding(r.Scope)
 			must(t, s.CollectionFailed(ctx, b, "fixture"))
 			missing, e := s.Missing(ctx, r.Scope, b.ID)
 			must(t, e)

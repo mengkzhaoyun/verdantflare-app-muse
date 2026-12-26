@@ -42,7 +42,7 @@ func setup(t *testing.T) (*Store, string) {
 func request(m Media, key string) Request {
 	return Request{Scope: Scope{"org", "project", "owner"}, Key: key, DomainTask: "task-" + key, Account: "account", Model: "fixture", Operation: "generate", Media: m, InputHash: hash([]byte("test prompt"))}
 }
-func bind(r Request, c Call) Binding { return Binding{r.Scope, c.ID, r.Account, r.Media} }
+func bind(r Request, c Call) Binding { return c.Binding(r.Scope) }
 func start(t *testing.T, s *Store, r Request) Binding {
 	t.Helper()
 	ctx := t.Context()
@@ -225,6 +225,10 @@ func TestRevocationAndOriginalAccount(t *testing.T) {
 	expect(t, e, ErrState)
 	expect(t, s.ResumeBinding(ctx, b, "different"), ErrConflict)
 	must(t, s.ResumeBinding(ctx, b, "old-job"))
+	expect(t, s.CheckAccess(ctx, b), ErrAccess)
+	resumed, err := s.Get(ctx, b.Scope, b.ID)
+	must(t, err)
+	b = resumed.Binding(r.Scope)
 	must(t, s.CheckAccess(ctx, b))
 	must(t, s.ProviderFailed(ctx, b, "old-job"))
 	start(t, s, v)

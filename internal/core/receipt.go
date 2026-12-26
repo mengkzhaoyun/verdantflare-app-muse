@@ -11,6 +11,13 @@ type Binding struct {
 	Scope
 	ID, Account string
 	Media       Media
+	epoch       int64
+}
+
+// Binding snapshots the grant used by this order. The host captures it before
+// starting work and retains it through asynchronous callbacks.
+func (c Call) Binding(sc Scope) Binding {
+	return Binding{Scope: sc, ID: c.ID, Account: c.Account, Media: c.Media, epoch: c.epoch}
 }
 
 func (s *Store) change(ctx context.Context, b Binding, fn func(*sql.Tx, Call) error) error {
@@ -19,7 +26,7 @@ func (s *Store) change(ctx context.Context, b Binding, fn func(*sql.Tx, Call) er
 		if err != nil {
 			return err
 		}
-		if c.Account != b.Account || c.Media != b.Media {
+		if c.Account != b.Account || c.Media != b.Media || c.epoch != b.epoch {
 			return ErrAccess
 		}
 		return fn(tx, c)
@@ -70,7 +77,8 @@ func (s *Store) RecordReceipt(ctx context.Context, b Binding, job, rejection str
 }
 
 // ResumeBinding requires the host to reverify the original principal and job
-// after reauthorization. It cannot requeue or submit a call.
+// after reauthorization. It cannot requeue or submit a call. On a grant
+// change the host must use Get and Call.Binding to issue a new snapshot.
 func (s *Store) ResumeBinding(ctx context.Context, b Binding, job string) error {
 	return s.change(ctx, b, func(tx *sql.Tx, c Call) error {
 		if !valid(job) || job != c.Job {
@@ -96,6 +104,9 @@ func (s *Store) CheckAccess(ctx context.Context, b Binding) error {
 
 func (s *Store) ProviderFailed(ctx context.Context, b Binding, job string) error {
 	return s.change(ctx, b, func(tx *sql.Tx, c Call) error {
+		if err := authorized(tx, b.Scope, c); err != nil {
+			return err
+		}
 		if job == "" || job != c.Job {
 			return ErrConflict
 		}
