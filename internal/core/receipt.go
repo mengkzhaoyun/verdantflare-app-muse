@@ -1,0 +1,111 @@
+package core
+
+import (
+	"context"
+	"database/sql"
+)
+
+// Binding identifies an already verified account and local order, never a
+// title, the last item in a conversation, or a temporary download URL.
+type Binding struct {
+	Scope
+	ID, Account string
+	Media       Media
+}
+
+func (s *Store) change(ctx context.Context, b Binding, fn func(*sql.Tx, Call) error) error {
+	return s.write(ctx, func(tx *sql.Tx) error {
+		c, err := lookup(ctx, tx, b.Scope, "id", b.ID)
+		if err != nil {
+			return err
+		}
+		if c.Account != b.Account || c.Media != b.Media {
+			return ErrAccess
+		}
+		return fn(tx, c)
+	})
+}
+
+// RecordReceipt records local evidence even when revocation raced the reply.
+// No receipt means Unknown; callers must never interpret a timeout as rejection.
+func (s *Store) RecordReceipt(ctx context.Context, b Binding, job, rejection string) error {
+	if (job == "") == (rejection == "") {
+		return ErrInvalid
+	}
+	if job != "" && !valid(job) {
+		return ErrInvalid
+	}
+	switch rejection {
+	case "", "provider_rejected", "moderation", "rate_limited", "authorization_required", "entitlement_exhausted":
+	default:
+		return ErrInvalid
+	}
+	return s.change(ctx, b, func(tx *sql.Tx, c Call) error {
+		if c.State != Unknown {
+			if job != "" && job == c.Job {
+				return nil
+			}
+			if rejection != "" && c.State == Failed && c.Job == "" && c.Reason == rejection {
+				return nil
+			}
+			return ErrConflict
+		}
+		state := Failed
+		if job != "" {
+			state = Running
+		}
+		res, err := tx.Exec("UPDATE OR IGNORE calls SET state=?,job=?,accepted=?,reason=? WHERE id=?", state, job, job != "", rejection, c.ID)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return ErrConflict
+		}
+		return nil
+	})
+}
+
+// ResumeBinding requires the host to reverify the original principal and job
+// after reauthorization. It cannot requeue or submit a call.
+func (s *Store) ResumeBinding(ctx context.Context, b Binding, job string) error {
+	return s.change(ctx, b, func(tx *sql.Tx, c Call) error {
+		if !valid(job) || job != c.Job {
+			return ErrConflict
+		}
+		if c.State != Running && c.State != Collecting && c.State != Incomplete && c.State != Succeeded {
+			return ErrState
+		}
+		v, err := epoch(tx, b.Org, b.Account, b.Media)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec("UPDATE calls SET epoch=? WHERE id=?", v, b.ID)
+		return err
+	})
+}
+
+// CheckAccess must be called before any provider operation. Local reads of
+// already stored artifacts use project permissions independently.
+func (s *Store) CheckAccess(ctx context.Context, b Binding) error {
+	return s.change(ctx, b, func(tx *sql.Tx, c Call) error { return authorized(tx, b.Scope, c) })
+}
+
+func (s *Store) ProviderFailed(ctx context.Context, b Binding, job string) error {
+	return s.change(ctx, b, func(tx *sql.Tx, c Call) error {
+		if job == "" || job != c.Job {
+			return ErrConflict
+		}
+		if c.State == Failed && c.Reason == "provider_failed" {
+			return nil
+		}
+		if c.State != Running {
+			return ErrState
+		}
+		_, err := tx.Exec("UPDATE calls SET state=?,reason='provider_failed' WHERE id=?", Failed, c.ID)
+		return err
+	})
+}
