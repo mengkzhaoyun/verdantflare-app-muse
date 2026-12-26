@@ -1,0 +1,56 @@
+name: Muse channel
+on:
+  push:
+    branches: [release]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: muse-release
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify version and dependencies
+        id: package
+        run: |
+          set -euo pipefail
+          version=$(cat VERSION)
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          echo "name=muse-channel-$version" >> "$GITHUB_OUTPUT"
+          python -m pip install httpx==0.28.1
+          go mod download
+          go mod verify
+      - name: Build and test order core and channel
+        run: |
+          go build -mod=readonly ./...
+          go vet ./...
+          go test -race -count=1 -v ./...
+      - name: Test Python order client
+        run: python -B -m unittest discover -s clients/python -v
+      - name: Package tested Go module and Python client
+        env:
+          NAME: ${{ steps.package.outputs.name }}
+        run: |
+          git diff --exit-code
+          git archive --format=tar.gz --prefix="$NAME/" -o "$NAME.tar.gz" HEAD VERSION go.mod go.sum internal clients/python
+          sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: |
+            *.tar.gz
+            *.tar.gz.sha256
+          if-no-files-found: error
