@@ -78,7 +78,23 @@ def check(domain, field, adapter, server, sample):
                 raise AssertionError("lost conflict accepted a different request")
             assert transport.posts == 2
         else:
-            receipt = orders.by_key(key)
+            original = dict(task=task, key=key, account="account", model=model, operation="generate",
+                            parameters=dict(reversed(list(args.items()))))
+            receipt = orders.recover(**original)
+            assert receipt == orders.by_key(key)
+            for different in (dict(task="other"), dict(account="other"), dict(model="other"),
+                              dict(parameters=dict(args, prompt="private changed"))):
+                try:
+                    orders.recover(**{**original, **different})
+                except httpx.HTTPStatusError as exc:
+                    assert exc.response.status_code == 409
+                else:
+                    raise AssertionError("recovery accepted different intent")
+            assert transport.posts == 0
+            if cfg["phase"] == "recover":
+                assert receipt["state"] == "queued" and receipt["accepted"] is None
+                print(domain, "recover OK")
+                return
             assert receipt["state"] == "succeeded" and receipt["accepted"] is True
             assert orders.status(receipt["call_id"]) == receipt
             assert orders.result(receipt["call_id"]) == (Path(cfg["fixtures"]) / sample).read_bytes()

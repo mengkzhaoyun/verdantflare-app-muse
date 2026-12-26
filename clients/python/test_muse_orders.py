@@ -63,12 +63,28 @@ class OrdersTest(unittest.TestCase):
                         self.assertEqual(req.url.path, "/v1/calls/by-idempotency/k")
                         self.assertEqual(json.loads(req.headers["X-Muse-Expected-Intent"]),
                                          json.loads(sent[0].content))
-                        return httpx.Response(200, json=valid)
+                        digest = sha256(req.headers["X-Muse-Expected-Intent"].encode()).hexdigest()
+                        return httpx.Response(200, json=valid,
+                                              headers={"X-Muse-Verified-Intent-SHA256": digest})
 
                     got = self.client(media, reply).submit(task="t", key="k", account="a",
                                                           model="m", operation="generate", parameters={})
                     self.assertEqual(got, valid)
                     self.assertEqual([r.method for r in sent], ["POST", "GET"])
+
+    def test_recovery_requires_verified_query(self):
+        for media in ("image", "video"):
+            for headers in ({}, {"X-Muse-Verified-Intent-SHA256": "0" * 64}):
+                with self.subTest(media=media, headers=headers):
+                    def reply(req):
+                        self.assertEqual(req.method, "GET")
+                        self.assertNotIn("secret", req.headers["X-Muse-Expected-Intent"])
+                        return httpx.Response(200, headers=headers, json=receipt(media))
+
+                    with self.assertRaisesRegex(ValueError, "unverified_intent"):
+                        self.client(media, reply).recover(task="t", key="k", account="a",
+                                                          model="m", operation="generate",
+                                                          parameters={"prompt": "secret"})
 
     def test_original_must_be_complete_and_bound(self):
         for media, mime, other in [("image", "image/webp", "video/mp4"),

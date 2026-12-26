@@ -4,6 +4,8 @@ package channel
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -188,12 +190,18 @@ func (h Handler) byKey(w http.ResponseWriter, r *http.Request) {
 		failure(w, core.ErrMissing)
 		return
 	}
-	if expected := r.Header.Get("X-Muse-Expected-Intent"); expected != "" {
-		in, err := decode(strings.NewReader(expected))
+	if expected := r.Header.Values("X-Muse-Expected-Intent"); len(expected) != 0 {
+		if len(expected) != 1 {
+			failure(w, core.ErrInvalid)
+			return
+		}
+		in, err := decode(strings.NewReader(expected[0]))
 		if err != nil || !c.Matches(in.request(p)) {
 			failure(w, core.ErrConflict)
 			return
 		}
+		sum := sha256.Sum256([]byte(expected[0]))
+		w.Header().Set("X-Muse-Verified-Intent-SHA256", hex.EncodeToString(sum[:]))
 	}
 	send(w, c)
 }

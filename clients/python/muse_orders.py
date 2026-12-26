@@ -58,14 +58,24 @@ class Orders:
         self._id(data.get("call_id"))
         return data
 
-    def submit(self, *, task, key, account, model, operation, parameters):
+    def _intent(self, *, task, key, account, model, operation, parameters):
         # Order identifiers and digest only. The domain retains the original request.
         payload = json.dumps(parameters, sort_keys=True, separators=(",", ":"),
                              ensure_ascii=False, allow_nan=False).encode()
-        body = dict(schema_version=1, domain_task_id=self._id(task),
+        return dict(schema_version=1, domain_task_id=self._id(task),
                     idempotency_key=self._id(key), channel_account_id=self._id(account),
                     model_id=self._id(model), operation=self._id(operation),
                     input_sha256=sha256(payload).hexdigest())
+
+    def recover(self, *, task, key, account, model, operation, parameters):
+        """Rebuild the query from the domain record after restart. Never POST."""
+        body = self._intent(task=task, key=key, account=account, model=model,
+                            operation=operation, parameters=parameters)
+        return self.by_key(key, expected=body)
+
+    def submit(self, *, task, key, account, model, operation, parameters):
+        body = self._intent(task=task, key=key, account=account, model=model,
+                            operation=operation, parameters=parameters)
         # A missing reply never authorizes a second POST.
         try:
             response = self.client.post("/v1/calls", json=body, follow_redirects=False)
@@ -80,9 +90,17 @@ class Orders:
             return self.by_key(key, expected=body)
 
     def by_key(self, key, *, expected=None):
-        headers = {"X-Muse-Expected-Intent": json.dumps(expected)} if expected else {}
-        return self._receipt(self.client.get("/v1/calls/by-idempotency/" + self._id(key),
-                                             headers=headers, follow_redirects=False))
+        headers = {}
+        if expected is not None:
+            encoded = json.dumps(expected, sort_keys=True, separators=(",", ":"))
+            headers["X-Muse-Expected-Intent"] = encoded
+        response = self.client.get("/v1/calls/by-idempotency/" + self._id(key),
+                                   headers=headers, follow_redirects=False)
+        data = self._receipt(response)
+        if expected is not None and (
+                response.headers.get("X-Muse-Verified-Intent-SHA256") != sha256(encoded.encode()).hexdigest()):
+            raise ValueError("unverified_intent")
+        return data
 
     def status(self, call_id):
         return self._receipt(self.client.get("/v1/calls/" + self._id(call_id),

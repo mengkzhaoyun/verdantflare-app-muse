@@ -59,6 +59,17 @@ func TestDomainLoopback(t *testing.T) {
 		t.Logf("%s", out)
 	}
 	run("queue")
+	// Restart with a fresh store and no admission callback. Recovery must
+	// work even if the host has closed new submissions.
+	srv.Close()
+	must(t, h.Store.Close())
+	store, err := core.Open(ctx, db)
+	must(t, err)
+	defer store.Close()
+	h.Store, h.Admit = store, nil
+	srv = httptest.NewServer(h.Routes())
+	defer srv.Close()
+	run("recover")
 	for len(admitted) > 0 {
 		r := <-admitted
 		if _, ok := input[string(r.Media)]; !ok {

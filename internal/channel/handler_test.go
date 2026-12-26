@@ -99,6 +99,23 @@ func TestLookupAndDelivery(t *testing.T) {
 	if call(t, api, "image", "/v1/calls", in, 200).Body.String() != post.Body.String() {
 		t.Fatal("duplicate order")
 	}
+	for _, values := range [][]string{{in}, {in, in}, {""}} {
+		req := httptest.NewRequest("GET", "/v1/calls/by-idempotency/result", nil)
+		req.Header.Set("X-Test", "image")
+		for _, value := range values {
+			req.Header.Add("X-Muse-Expected-Intent", value)
+		}
+		w := httptest.NewRecorder()
+		api.ServeHTTP(w, req)
+		verified := w.Header().Get("X-Muse-Verified-Intent-SHA256")
+		if len(values) == 1 && values[0] == in {
+			if w.Code != 200 || verified != digest([]byte(in)) {
+				t.Fatal("missing intent confirmation")
+			}
+		} else if w.Code < 400 || verified != "" {
+			t.Fatal("ambiguous or empty intent confirmed")
+		}
+	}
 	call(t, api, "image", "/v1/calls", strings.Replace(in, "fixture", "changed", 1), 409)
 	url := "/v1/calls/" + c.ID
 	for _, who := range []string{"other-user", "other-org", "other-project", "video"} {
