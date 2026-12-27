@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	_ "modernc.org/sqlite"
@@ -57,7 +58,47 @@ type Request struct {
 	Key, DomainTask, Account, Model, Operation string
 	Media                                      Media
 	InputHash                                  string
+	// Omit absent sources so that older requests keep their exact fingerprint.
+	Source *ImageSource  `json:"source,omitempty"`
+	Import *ProjectInput `json:"import,omitempty"`
 }
+
+// ProjectInput is resolved from a verified domain task within Request.Scope.
+// It has no local parent call and cannot be used as a generated output.
+type ProjectInput struct {
+	Revision, Artifact, SHA256 string
+	References                 []Reference `json:"references,omitempty"`
+}
+
+type Reference struct {
+	Artifact string `json:"artifact_id"`
+	SHA256   string `json:"sha256"`
+}
+
+func (p ProjectInput) matches(other ProjectInput) bool {
+	return p.Revision == other.Revision && p.Artifact == other.Artifact &&
+		p.SHA256 == other.SHA256 && slices.Equal(p.References, other.References)
+}
+
+func (p ProjectInput) valid(media Media, operation string) bool {
+	if !revisionID.MatchString(p.Revision) || (len(p.References) > 0 && media != Image) {
+		return false
+	}
+	for _, ref := range p.References {
+		if !fixedID.MatchString(ref.Artifact) || !digest.MatchString(ref.SHA256) {
+			return false
+		}
+	}
+	if media == Image && operation == "generate" {
+		return len(p.References) > 0 && p.Artifact == "" && p.SHA256 == ""
+	}
+	return fixedID.MatchString(p.Artifact) && digest.MatchString(p.SHA256) &&
+		(media == Image && operation == "edit" || media == Video && operation == "generate")
+}
+
+var revisionID = regexp.MustCompile("^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$")
+var fixedID = regexp.MustCompile("^vfa1_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+
 type Call struct {
 	ID, Key, Account, Job, Reason string
 	Media                         Media
@@ -83,6 +124,13 @@ func valid(ids ...string) bool {
 func (s Scope) valid() bool { return valid(s.Org, s.Project, s.User) }
 func (m Media) valid() bool { return m == Image || m == Video }
 func (r Request) check() error {
+	if p := r.Import; p != nil && (r.Source != nil || !p.valid(r.Media, r.Operation)) {
+		return ErrInvalid
+	}
+	if r.Source != nil && (!valid(r.Source.ID) || r.Source.Slot < 0 || !digest.MatchString(r.Source.SHA256) ||
+		!(r.Media == Image && r.Operation == "edit" || r.Media == Video && r.Operation == "generate")) {
+		return ErrInvalid
+	}
 	if !r.Scope.valid() || !r.Media.valid() || !valid(r.Key, r.DomainTask, r.Account, r.Model, r.Operation) || !digest.MatchString(r.InputHash) {
 		return ErrInvalid
 	}
@@ -110,6 +158,14 @@ CREATE INDEX IF NOT EXISTS queue ON calls(account,state,seq);
 CREATE TABLE IF NOT EXISTS outputs(
  call_id TEXT NOT NULL REFERENCES calls(id),slot INTEGER NOT NULL,mime TEXT NOT NULL,size INTEGER NOT NULL,sha TEXT NOT NULL,
  content BLOB,PRIMARY KEY(call_id,slot));
+CREATE TABLE IF NOT EXISTS image_sources(
+ child TEXT PRIMARY KEY REFERENCES calls(id),parent TEXT NOT NULL,slot INTEGER NOT NULL,sha TEXT NOT NULL,
+ FOREIGN KEY(parent,slot) REFERENCES outputs(call_id,slot));
+CREATE TABLE IF NOT EXISTS project_inputs(
+ child TEXT PRIMARY KEY REFERENCES calls(id),revision TEXT NOT NULL,artifact TEXT NOT NULL,sha TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS project_references(
+ child TEXT NOT NULL REFERENCES project_inputs(child),position INTEGER NOT NULL,
+ artifact TEXT NOT NULL,sha TEXT NOT NULL,PRIMARY KEY(child,position));
 `
 
 // Open opens one persistent database. All read/modify/write sequences acquire
@@ -185,6 +241,10 @@ func (s *Store) SetGrant(ctx context.Context, org, account string, m Media, on b
 			return err
 		}
 		_, err = tx.Exec("UPDATE calls SET state='cancelled',accepted=0,reason='revoked' WHERE account=? AND media=? AND state='queued'", account, m)
+		if err == nil && m == Image {
+			_, err = tx.ExecContext(ctx, `UPDATE calls SET state='cancelled',accepted=0,reason='revoked'
+ WHERE account=? AND state='queued' AND id IN (SELECT child FROM image_sources)`, account)
+		}
 		return err
 	})
 }
@@ -250,6 +310,9 @@ func (s *Store) Enqueue(ctx context.Context, r Request) (Call, error) {
 		if e != nil {
 			return e
 		}
+		if _, e = loadSource(ctx, tx, r); e != nil {
+			return e
+		}
 		id := "muse_" + rand.Text()
 		res, e := tx.Exec(`INSERT INTO calls(id,org,project,actor,idem,task,account,media,epoch,fingerprint,state)
  VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`, id, r.Org, r.Project, r.User, r.Key, r.DomainTask, r.Account, r.Media, v, r.fingerprint(), Queued)
@@ -263,6 +326,21 @@ func (s *Store) Enqueue(ctx context.Context, r Request) (Call, error) {
 		if n != 1 {
 			return ErrConflict
 		}
+		if p := r.Import; p != nil {
+			if _, e = tx.ExecContext(ctx, "INSERT INTO project_inputs(child,revision,artifact,sha) VALUES(?,?,?,?)", id, p.Revision, p.Artifact, p.SHA256); e != nil {
+				return e
+			}
+			for pos, ref := range p.References {
+				if _, e = tx.ExecContext(ctx, "INSERT INTO project_references(child,position,artifact,sha) VALUES(?,?,?,?)", id, pos, ref.Artifact, ref.SHA256); e != nil {
+					return e
+				}
+			}
+		}
+		if src := r.Source; src != nil {
+			if _, e = tx.ExecContext(ctx, "INSERT INTO image_sources(child,parent,slot,sha) VALUES(?,?,?,?)", id, src.ID, src.Slot, src.SHA256); e != nil {
+				return e
+			}
+		}
 		c, e = lookup(ctx, tx, r.Scope, "id", id)
 		return e
 	})
@@ -275,10 +353,50 @@ func (s *Store) Enqueue(ctx context.Context, r Request) (Call, error) {
 // Claim grants the only handoff for this intent. A crash immediately after
 // commit is indistinguishable from a lost reply, so start in Unknown.
 func (s *Store) Claim(ctx context.Context, r Request) (Call, error) {
+	c, _, err := s.claim(ctx, r, nil, nil)
+	return c, err
+}
+
+// ClaimSource returns the exact original only to the worker that committed
+// the handoff. A failed or repeated claim never yields source bytes.
+func (s *Store) ClaimSource(ctx context.Context, r Request) (Call, []byte, error) {
+	if r.Source == nil {
+		return Call{}, nil, ErrInvalid
+	}
+	return s.claim(ctx, r, nil, nil)
+}
+
+type ReferenceData struct {
+	Artifact string
+	Data     []byte
+}
+
+// ClaimImport requires the verified bytes again at handoff, never at recovery.
+func (s *Store) ClaimImport(ctx context.Context, r Request, data []byte, refs ...ReferenceData) (Call, error) {
+	if r.Import == nil {
+		return Call{}, ErrInvalid
+	}
+	c, _, err := s.claim(ctx, r, data, refs)
+	return c, err
+}
+
+func (s *Store) claim(ctx context.Context, r Request, data []byte, refs []ReferenceData) (Call, []byte, error) {
 	if err := r.check(); err != nil {
-		return Call{}, err
+		return Call{}, nil, err
+	}
+	if p := r.Import; p != nil {
+		if len(refs) != len(p.References) || (p.Artifact == "" && len(data) != 0) ||
+			(p.Artifact != "" && (len(data) == 0 || hash(data) != p.SHA256)) {
+			return Call{}, nil, ErrIntegrity
+		}
+		for i, ref := range refs {
+			if ref.Artifact != p.References[i].Artifact || len(ref.Data) == 0 || hash(ref.Data) != p.References[i].SHA256 {
+				return Call{}, nil, ErrIntegrity
+			}
+		}
 	}
 	var c Call
+	var source []byte
 	err := s.write(ctx, func(tx *sql.Tx) error {
 		old, e := lookup(ctx, tx, r.Scope, "idem", r.Key)
 		if e != nil {
@@ -301,6 +419,10 @@ func (s *Store) Claim(ctx context.Context, r Request) (Call, error) {
 		if head != old.ID {
 			return ErrBusy
 		}
+		source, e = loadSource(ctx, tx, r)
+		if e != nil {
+			return e
+		}
 		if _, e = tx.ExecContext(ctx, "UPDATE calls SET state=?,reason='submission_unknown' WHERE id=?", Unknown, head); e != nil {
 			return e
 		}
@@ -308,7 +430,39 @@ func (s *Store) Claim(ctx context.Context, r Request) (Call, error) {
 		return e
 	})
 	if err != nil {
-		return Call{}, err
+		return Call{}, nil, err
 	}
-	return c, nil
+	return c, source, nil
+}
+
+// ImageSource identifies an immutable output in the same local ledger.
+type ImageSource struct {
+	ID     string `json:"id"`
+	Slot   int    `json:"slot"`
+	SHA256 string `json:"sha256"`
+}
+
+func loadSource(ctx context.Context, tx *sql.Tx, r Request) ([]byte, error) {
+	src := r.Source
+	if src == nil {
+		return nil, nil
+	}
+	parent, err := lookup(ctx, tx, r.Scope, "id", src.ID)
+	if err != nil {
+		return nil, err
+	}
+	if parent.Media != Image || parent.Account != r.Account || parent.State != Succeeded {
+		return nil, ErrInvalid
+	}
+	if err = authorized(tx, r.Scope, parent); err != nil {
+		return nil, err
+	}
+	meta, data, err := readSlot(ctx, tx, r.Scope, src.ID, src.Slot)
+	if err != nil {
+		return nil, err
+	}
+	if !meta.valid(Image) || meta.SHA256 != src.SHA256 || !meta.matches(data) {
+		return nil, ErrIntegrity
+	}
+	return data, nil
 }

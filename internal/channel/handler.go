@@ -4,6 +4,7 @@ package channel
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -21,10 +22,20 @@ type Principal struct {
 	Media core.Media
 }
 type Handler struct {
-	Store        *core.Store
-	Authenticate func(*http.Request) (Principal, error)
+	// RequireCurrentGrant restricts managed reads without changing internal
+	// recovery of provider receipts for completed or cancelled orders.
+	RequireCurrentGrant bool
+	Store               *core.Store
+	Authenticate        func(*http.Request) (Principal, error)
 	// Admit is unset in production until the channel is ready.
 	Admit func(Principal, core.Request) bool
+	// ResolveInput handles mixed-domain hosts. Never combine it with legacy resolvers.
+	ResolveInput func(context.Context, core.Request) (*core.ImageSource, *core.ProjectInput, error)
+	// ResolveSource checks the authorized domain record, including its input
+	// digest. A nil result is only for a task with no local source image.
+	ResolveSource func(context.Context, core.Request) (*core.ImageSource, error)
+	// ResolveImport checks the same principal and digest against a private domain snapshot.
+	ResolveImport func(context.Context, core.Request) (*core.ProjectInput, error)
 }
 
 type intent struct {
@@ -169,6 +180,35 @@ func (h Handler) create(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, "channel_unavailable")
 		return
 	}
+	if h.ResolveInput != nil {
+		if h.ResolveSource != nil || h.ResolveImport != nil {
+			failure(w, core.ErrConflict)
+			return
+		}
+		req.Source, req.Import, err = h.ResolveInput(r.Context(), req)
+		if err != nil {
+			failure(w, err)
+			return
+		}
+	}
+	if h.ResolveSource != nil {
+		req.Source, err = h.ResolveSource(r.Context(), req)
+		if err != nil {
+			failure(w, err)
+			return
+		}
+	}
+	if h.ResolveImport != nil {
+		req.Import, err = h.ResolveImport(r.Context(), req)
+		if err != nil {
+			failure(w, err)
+			return
+		}
+	}
+	if req.Operation == "edit" && req.Source == nil && req.Import == nil {
+		failure(w, core.ErrMissing)
+		return
+	}
 	c, err := h.Store.Enqueue(r.Context(), req)
 	if err != nil {
 		failure(w, err)
@@ -190,14 +230,27 @@ func (h Handler) byKey(w http.ResponseWriter, r *http.Request) {
 		failure(w, core.ErrMissing)
 		return
 	}
+	if h.RequireCurrentGrant {
+		if err := h.Store.CheckVisible(r.Context(), p.Scope, c.ID, p.Media); err != nil {
+			failure(w, err)
+			return
+		}
+	}
 	if expected := r.Header.Values("X-Muse-Expected-Intent"); len(expected) != 0 {
 		if len(expected) != 1 {
 			failure(w, core.ErrInvalid)
 			return
 		}
 		in, err := decode(strings.NewReader(expected[0]))
-		if err != nil || !c.Matches(in.request(p)) {
+		if err != nil || in.Key != c.Key {
 			failure(w, core.ErrConflict)
+			return
+		}
+		if _, err = h.Store.RecoverRequest(r.Context(), in.request(p)); err != nil {
+			if errors.Is(err, core.ErrInvalid) {
+				err = core.ErrConflict
+			}
+			failure(w, err)
 			return
 		}
 		sum := sha256.Sum256([]byte(expected[0]))
@@ -218,6 +271,12 @@ func (h Handler) lookup(w http.ResponseWriter, r *http.Request) (Principal, core
 	if c.Media != p.Media {
 		failure(w, core.ErrMissing)
 		return p, c, false
+	}
+	if h.RequireCurrentGrant {
+		if err := h.Store.CheckVisible(r.Context(), p.Scope, c.ID, p.Media); err != nil {
+			failure(w, err)
+			return p, core.Call{}, false
+		}
 	}
 	return p, c, true
 }
@@ -245,11 +304,21 @@ func (h Handler) result(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "result_unavailable")
 		return
 	}
-	meta, body, err := h.Store.Read(r.Context(), p.Scope, c.ID, slot)
+	read := h.Store.Read
+	if h.RequireCurrentGrant {
+		read = h.Store.WorkOriginal
+	}
+	meta, body, err := read(r.Context(), p.Scope, c.ID, slot)
 	if err != nil {
 		failure(w, err)
 		return
 	}
+	total, err := h.Store.OutputCount(r.Context(), p.Scope, c.ID)
+	if err != nil {
+		failure(w, err)
+		return
+	}
+	w.Header().Set("X-Output-Count", strconv.Itoa(total))
 	w.Header().Set("Content-Type", meta.MIME)
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.Header().Set("X-Content-SHA256", meta.SHA256)

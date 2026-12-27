@@ -1,6 +1,7 @@
 package channel
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -147,5 +148,62 @@ func TestLookupAndDelivery(t *testing.T) {
 	w = call(t, api, "image", url+"/result?output_index=0", "", 200)
 	if w.Body.String() != string(body) || w.Header().Get("X-Content-SHA256") != digest(body) || w.Header().Get("X-Call-ID") != c.ID {
 		t.Fatal("bad result")
+	}
+}
+
+func TestSourceAdmissionAndRecovery(t *testing.T) {
+	ctx := t.Context()
+	h := testHost(t, filepath.Join(t.TempDir(), "orders.db"))
+	scope := core.Scope{Org: "org", Project: "p", User: "u"}
+	req := core.Request{Scope: scope, Key: "parent", DomainTask: "parent", Media: core.Image, Account: "account", Operation: "generate", Model: "fixture", InputHash: digest([]byte("input"))}
+	_, e := h.Store.Enqueue(ctx, req)
+	must(t, e)
+	c, e := h.Store.Claim(ctx, req)
+	must(t, e)
+	b := c.Binding(scope)
+	data := []byte("base")
+	must(t, h.Store.RecordReceipt(ctx, b, "base-job", ""))
+	must(t, h.Store.Manifest(ctx, b, "base-job", []core.Original{{MIME: "image/webp", Size: int64(len(data)), SHA256: digest(data)}}))
+	must(t, h.Store.Deliver(ctx, b, "base-job", 0, data))
+	edit := strings.Replace(payload(t, "child"), "generate", "edit", 1)
+	const path = "/v1/calls"
+	h.Admit = allow
+	call(t, h.Routes(), "image", path, edit, 404)
+	call(t, h.Routes(), "image", path, edit[:len(edit)-1]+`,"source":{}}`, 400)
+	h.ResolveSource = func(context.Context, core.Request) (*core.ImageSource, error) { return nil, core.ErrAccess }
+	call(t, h.Routes(), "image", path, edit, 403)
+	if _, err := h.Store.ByKey(ctx, scope, "child"); !errors.Is(err, core.ErrMissing) {
+		t.Fatal("failed resolution wrote an order")
+	}
+	ref := core.ImageSource{ID: c.ID, Slot: 0, SHA256: digest(data)}
+	h.ResolveSource = func(context.Context, core.Request) (*core.ImageSource, error) { return &ref, nil }
+	first := call(t, h.Routes(), "image", path, edit, 200)
+	if strings.Contains(first.Body.String(), ref.ID) || strings.Contains(first.Body.String(), ref.SHA256) {
+		t.Fatal("source leaked on wire")
+	}
+	if next := call(t, h.Routes(), "image", path, edit, 200); next.Body.String() != first.Body.String() {
+		t.Fatal("duplicate")
+	}
+	ref.Slot = 1
+	call(t, h.Routes(), "image", path, edit, 409)
+	h.Admit = nil
+	h.ResolveSource = func(context.Context, core.Request) (*core.ImageSource, error) {
+		t.Fatal("unexpected resolution")
+		return nil, nil
+	}
+	call(t, h.Routes(), "image", path, edit, 503)
+	for _, expected := range []string{edit, payload(t, "parent"), strings.Replace(edit, "fixture", "another", 1)} {
+		r := httptest.NewRequest("GET", path+"/by-idempotency/child", nil)
+		r.Header.Set("X-Test", "image")
+		r.Header.Set("X-Muse-Expected-Intent", expected)
+		w := httptest.NewRecorder()
+		h.Routes().ServeHTTP(w, r)
+		if expected == edit {
+			if w.Code != 200 || w.Body.String() != first.Body.String() || w.Header().Get("X-Muse-Verified-Intent-SHA256") != digest([]byte(expected)) {
+				t.Fatal("failed to verify original")
+			}
+		} else if w.Code != 409 || w.Header().Get("X-Muse-Verified-Intent-SHA256") != "" {
+			t.Fatal("verified mismatched request")
+		}
 	}
 }

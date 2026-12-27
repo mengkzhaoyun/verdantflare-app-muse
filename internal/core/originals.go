@@ -178,6 +178,17 @@ func readSlot(ctx context.Context, q queryer, sc Scope, id string, slot int) (Or
 	return o, data, err
 }
 
+// OutputCount returns the immutable manifest size within the caller's scope.
+func (s *Store) OutputCount(ctx context.Context, sc Scope, id string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM outputs JOIN calls ON calls.id=outputs.call_id
+		WHERE org=? AND project=? AND actor=? AND id=?`, sc.Org, sc.Project, sc.User, id).Scan(&n)
+	if err == nil && n == 0 {
+		err = ErrMissing
+	}
+	return n, err
+}
+
 // Read verifies the stored bytes without mutating state or contacting a provider.
 func (s *Store) Read(ctx context.Context, sc Scope, id string, slot int) (Original, []byte, error) {
 	o, data, err := readSlot(ctx, s.db, sc, id, slot)

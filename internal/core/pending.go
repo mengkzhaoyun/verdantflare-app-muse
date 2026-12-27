@@ -1,6 +1,10 @@
 package core
 
-import "context"
+import (
+	"context"
+	"database/sql"
+	"errors"
+)
 
 // Intent lets the host retrieve its original request by domain task after
 // restart without persisting any prompts or signed media addresses here.
@@ -31,4 +35,62 @@ func (s *Store) Pending(ctx context.Context, sc Scope) ([]Intent, error) {
 		out = append(out, v)
 	}
 	return out, rows.Err()
+}
+
+// RecoverRequest reconstructs a domain request with its immutable local
+// binding. It never consults the latest project revision or grants admission.
+// Claim still checks permissions and the original bytes before handoff.
+func (s *Store) RecoverRequest(ctx context.Context, r Request) (Request, error) {
+	if err := r.check(); err != nil {
+		return Request{}, err
+	}
+	c, err := s.ByKey(ctx, r.Scope, r.Key)
+	if err != nil {
+		return Request{}, err
+	}
+	var source ImageSource
+	err = s.db.QueryRowContext(ctx, `SELECT parent,slot,sha FROM image_sources WHERE child=?`, c.ID).Scan(&source.ID, &source.Slot, &source.SHA256)
+	switch {
+	case err == nil:
+		if r.Source != nil && *r.Source != source {
+			return Request{}, ErrConflict
+		}
+		r.Source = &source
+	case !errors.Is(err, sql.ErrNoRows):
+		return Request{}, err
+	}
+	var pin ProjectInput
+	err = s.db.QueryRowContext(ctx, "SELECT revision,artifact,sha FROM project_inputs WHERE child=?", c.ID).Scan(&pin.Revision, &pin.Artifact, &pin.SHA256)
+	switch {
+	case err == nil:
+		rows, e := s.db.QueryContext(ctx, "SELECT position,artifact,sha FROM project_references WHERE child=? ORDER BY position", c.ID)
+		if e != nil {
+			return Request{}, e
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var pos int
+			var ref Reference
+			if e = rows.Scan(&pos, &ref.Artifact, &ref.SHA256); e != nil {
+				return Request{}, e
+			}
+			if pos != len(pin.References) {
+				return Request{}, ErrIntegrity
+			}
+			pin.References = append(pin.References, ref)
+		}
+		if e = rows.Err(); e != nil {
+			return Request{}, e
+		}
+		if r.Import != nil && !r.Import.matches(pin) {
+			return Request{}, ErrConflict
+		}
+		r.Import = &pin
+	case !errors.Is(err, sql.ErrNoRows):
+		return Request{}, err
+	}
+	if !c.Matches(r) {
+		return Request{}, ErrConflict
+	}
+	return r, nil
 }

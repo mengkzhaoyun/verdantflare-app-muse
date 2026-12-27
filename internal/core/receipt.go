@@ -99,7 +99,31 @@ func (s *Store) ResumeBinding(ctx context.Context, b Binding, job string) error 
 // CheckAccess must be called before any provider operation. Local reads of
 // already stored artifacts use project permissions independently.
 func (s *Store) CheckAccess(ctx context.Context, b Binding) error {
-	return s.change(ctx, b, func(tx *sql.Tx, c Call) error { return authorized(tx, b.Scope, c) })
+	return s.change(ctx, b, func(tx *sql.Tx, c Call) error {
+		return checkAccess(ctx, tx, b, c)
+	})
+}
+
+func checkAccess(ctx context.Context, tx *sql.Tx, b Binding, c Call) error {
+	if err := authorized(tx, b.Scope, c); err != nil || c.State != Unknown {
+		return err
+	}
+	// The video grant alone cannot authorize sending an image after revocation.
+	// Once accepted, polling the existing film no longer sends its source.
+	var stale bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+    SELECT 1 FROM image_sources i WHERE i.child=? AND NOT EXISTS (
+     SELECT 1 FROM calls p JOIN grants g ON g.account=p.account AND g.media=p.media
+     WHERE p.id=i.parent AND p.org=? AND p.project=? AND p.actor=? AND p.account=?
+      AND p.media='image' AND p.state='succeeded' AND g.enabled=1 AND g.epoch=p.epoch))`,
+		c.ID, b.Org, b.Project, b.User, b.Account).Scan(&stale)
+	if err != nil {
+		return err
+	}
+	if stale {
+		return ErrAccess
+	}
+	return nil
 }
 
 func (s *Store) ProviderFailed(ctx context.Context, b Binding, job string) error {

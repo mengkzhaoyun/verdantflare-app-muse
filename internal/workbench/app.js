@@ -1,0 +1,719 @@
+const samples = [
+  { seconds: 5, ratio: "16:9", width: 1280, height: 720, source: "文生 · 首帧" },
+  { seconds: 10, ratio: "3:4", width: 720, height: 960, source: "参考图" },
+].map((s) => ({ ...s, pixels: s.width + " × " + s.height }));
+
+function matchSample(width, height, seconds) {
+  return samples.findIndex(
+    (s) =>
+      s.width === width &&
+      s.height === height &&
+      s.seconds * 1000 === Math.round(seconds * 1000),
+  );
+}
+
+function bindQuick(draft) {
+  const box = $("choices"),
+    buttons = [...pane.querySelectorAll(".quick button")];
+  function sync() {
+    const s = samples[draft.sample];
+    buttons.forEach((b, i) => {
+      const label = s
+        ? [s.seconds + "s", s.ratio, "720p"][i]
+        : ["时长", "比例", "画质"][i];
+      b.querySelector("span").textContent = label;
+      b.title = s
+        ? b.getAttribute("aria-label") + " · " + label + " · " + s.pixels
+        : "尚未选择草稿样本";
+      b.setAttribute(
+        "aria-expanded",
+        String(!box.hidden && box.dataset.owner === b.id),
+      );
+    });
+  }
+  function node(tag, parent, text = "") {
+    const el = document.createElement(tag);
+    el.textContent = text;
+    parent.append(el);
+    return el;
+  }
+  function open(button, index) {
+    if (!box.hidden && box.dataset.owner === button.id) {
+      box.hidden = true;
+      sync();
+      return;
+    }
+    box.dataset.owner = button.id;
+    box.hidden = false;
+    box.replaceChildren();
+    const row = node("div", box);
+    row.className = "vrow";
+    node("b", row, ["时长", "画面比例", "分辨率"][index] + " · 官网实测");
+    const value = node("small", row);
+    function change(i) {
+      draft.sample = i;
+      draft.chosen = true;
+      const s = samples[i];
+      value.textContent = s.seconds + "s · " + s.ratio + " · " + s.pixels;
+      sync();
+    }
+    if (index === 0) {
+      const slider = node("input", box);
+      Object.assign(slider, {
+        type: "range",
+        min: 0,
+        max: 1,
+        step: 1,
+        value: Math.max(0, draft.sample),
+      });
+      slider.setAttribute("aria-label", "目标时长");
+      const ticks = node("div", box);
+      ticks.className = "vrow ticks";
+      function highlight() {
+        slider.setAttribute(
+          "aria-valuetext",
+          draft.sample < 0 ? "未选择" : samples[draft.sample].seconds + " 秒",
+        );
+        [...ticks.children].forEach((b, i) =>
+          b.setAttribute("aria-pressed", i === draft.sample),
+        );
+      }
+      slider.oninput = () => {
+        change(slider.valueAsNumber);
+        highlight();
+      };
+      samples.forEach(
+        (s, i) =>
+          (node("button", ticks, s.seconds + "s").onclick = () => {
+            slider.value = i;
+            slider.oninput();
+          }),
+      );
+      highlight();
+    } else if (index === 1) {
+      samples.forEach((s, i) => {
+        const option = node("button", box, s.ratio + "　" + s.pixels);
+        const shape = document.createElement("i");
+        if (i) shape.className = "portrait";
+        option.prepend(shape);
+        if (i === draft.sample) option.className = "chosen";
+        option.onclick = () => {
+          box.hidden = true;
+          change(i);
+        };
+      });
+    }
+    const selected = samples[draft.sample];
+    value.textContent = selected
+      ? selected.seconds + "s · " + selected.ratio + " · " + selected.pixels
+      : "请选择草稿样本";
+    sync();
+    const note = node("p", box);
+    note.className = "muted-caption";
+    note.classList.add("lines");
+    note.textContent =
+      index === 2
+        ? samples.map((s) => s.source + "　" + s.pixels).join("\n") +
+          "\n原片短边均为 720 像素。未确认可手动调画质。"
+        : "按原片联动时长、比例与尺寸，仅作草稿参考。";
+  }
+  buttons.forEach((b, i) => {
+    b.setAttribute("aria-controls", "choices");
+    b.onclick = () => open(b, i);
+  });
+  sync();
+  return (w, h, seconds) => {
+    if (!box.isConnected || draft.chosen) return;
+    draft.sample = matchSample(w, h, seconds);
+    if (box.hidden) return sync();
+    const index = buttons.findIndex((b) => b.id === box.dataset.owner);
+    box.hidden = true;
+    open(buttons[index], index);
+  };
+}
+
+document.addEventListener("pointerdown", (e) => {
+  const box = $("choices");
+  if (box && !box.hidden && !e.target.closest("#spec"))
+    $(box.dataset.owner).click();
+});
+document.addEventListener("keydown", (e) => {
+  const box = $("choices");
+  if (e.key === "Escape" && box && !box.hidden) {
+    const owner = $(box.dataset.owner);
+    owner.click();
+    owner.focus();
+  }
+});
+
+const $ = (id) => document.getElementById(id);
+const pane = $("pane"),
+  model = $("worksModelFilter"),
+  search = $("worksSearch");
+const states = [
+  "全部",
+  "已出图",
+  "已出片",
+  "进行中",
+  "待核对",
+  "失败",
+  "已取消",
+];
+const drafts = new Map();
+let rows = [],
+  enabled = [],
+  statusIndex = 0,
+  clean = false,
+  current = null,
+  mode = 0,
+  timer;
+const dark = matchMedia("(prefers-color-scheme:dark)");
+function theme() {
+  document.documentElement.dataset.theme = dark.matches ? "dark" : "light";
+}
+dark.onchange = theme;
+theme();
+function el(parent, tag, cls = "", text = "") {
+  const n = document.createElement(tag);
+  n.className = cls;
+  n.textContent = text;
+  parent.append(n);
+  return n;
+}
+function button(parent, label, fn, cls = "btn") {
+  const b = el(parent, "button", cls, label);
+  b.onclick = fn;
+  return b;
+}
+function toast(text) {
+  clearTimeout(timer);
+  $("toast").hidden = false;
+  $("toast").textContent = text;
+  timer = setTimeout(() => ($("toast").hidden = true), 2000);
+}
+function source(r) {
+  return "/original/" + encodeURIComponent(r.id) + "/" + r.slot;
+}
+function loadMedia(parent, r, full = false, meta = null, onVideo = null) {
+  const n = el(parent, r.video ? "video" : "img");
+  if (r.video) {
+    n.muted = true;
+    n.playsInline = true;
+    n.controls = full;
+    n.preload = full || parent.closest(".recentVideo") ? "auto" : "metadata";
+  } else n.alt = r.task;
+  n.onerror = () => {
+    n.replaceWith(
+      Object.assign(document.createElement("span"), {
+        className: "blank",
+        textContent: "原件不可用，请刷新并核对权限",
+      }),
+    );
+  };
+  const dimensions = () => {
+    if (!meta || !n.isConnected) return;
+    const w = n.videoWidth || n.naturalWidth,
+      h = n.videoHeight || n.naturalHeight;
+    if (!w || !h) return;
+    const gcd = (a, b) => (b ? gcd(b, a % b) : a),
+      d = gcd(w, h);
+    meta.textContent =
+      w / d +
+      ":" +
+      h / d +
+      (full ? " · " + w + " × " + h : "") +
+      (r.video && Number.isFinite(n.duration)
+        ? " · " + Number(n.duration.toFixed(3)) + " 秒"
+        : "");
+    if (r.video) onVideo?.(w, h, n.duration);
+  };
+  n.onload = n.onloadedmetadata = dimensions;
+  n.src = source(r) + (r.video && !full ? "#t=0.1" : "");
+}
+function page(name) {
+  document
+    .querySelectorAll("[data-page]")
+    .forEach((n) => n.classList.toggle("active", n.dataset.page === name));
+  $("pageWorks").hidden = name !== "works";
+  pane.hidden = name === "works";
+  pane.className = name === "studio" ? "studio-workbench" : "works-page";
+  pane.replaceChildren();
+  window.scrollTo(0, 0);
+}
+function works() {
+  page("works");
+  draw();
+}
+function draw() {
+  const grid = $("worksGrid"),
+    bar = $("statusChipBar");
+  grid.replaceChildren();
+  bar.replaceChildren();
+  const filtered = rows.filter(
+    (r) =>
+      (!model.value || model.value === r.media) &&
+      (!clean || r.st !== 5) &&
+      (r.id + " " + r.task)
+        .toLowerCase()
+        .includes(search.value.trim().toLowerCase()),
+  );
+  $("worksCountBadge").textContent = rows.filter((r) => r.available).length;
+  $("worksCleanBtn").disabled = !rows.some((r) => r.st === 5);
+  $("worksCleanBtn").textContent = clean ? "恢复失败记录" : "清理";
+  states.forEach((s, i) =>
+    button(
+      bar,
+      s + " " + filtered.filter((r) => !i || r.st === i).length,
+      () => {
+        statusIndex = i;
+        draw();
+      },
+      "status-chip" + (statusIndex === i ? " active" : ""),
+    ),
+  );
+  for (const r of filtered.filter(
+    (r) => !statusIndex || r.st === statusIndex,
+  )) {
+    const card = button(
+      grid,
+      "",
+      () => (r.available ? edit(r) : details(r)),
+      "gallery-card",
+    );
+    const thumb = el(card, "div", "card-thumb");
+    if (r.available) {
+      loadMedia(
+        thumb,
+        r,
+        false,
+        el(thumb, "span", "pill-overlay pill-model num"),
+      );
+      if (r.video) el(thumb, "span", "play", "▶");
+    } else el(thumb, "span", "blank", states[r.st]);
+    el(
+      thumb,
+      "span",
+      "pill-overlay pill-status " +
+        (r.st === 5 ? "err" : r.st > 2 ? "warn" : "ok"),
+      states[r.st],
+    );
+    el(
+      thumb,
+      "span",
+      "pill-overlay pill-acct",
+      "Muse " + (r.video ? "Video" : "Image"),
+    );
+    el(thumb, "span", "card-hover-edit", r.available ? "查看作品" : "任务详情");
+    const body = el(card, "div", "card-body");
+    el(body, "div", "card-prompt", r.task);
+    el(
+      body,
+      "div",
+      "card-foot",
+      r.id + (r.available ? " · #" + (r.slot + 1) : ""),
+    );
+  }
+  if (!grid.children.length)
+    el(
+      grid,
+      "div",
+      "works-empty",
+      rows.length ? "没有匹配的记录" : "当前项目暂无可见作品",
+    );
+}
+let checking;
+let lastCatalog;
+
+function applyCatalog(data, failed = false) {
+  const snapshot = JSON.stringify(data);
+  if (snapshot === lastCatalog) return;
+  const next = data.works.map((r) => ({
+    ...r,
+    available: r.slot !== null,
+    video: r.media === "video",
+    st:
+      {
+        failed: 5,
+        cancelled: 6,
+        acceptance_unknown: 4,
+        collection_failed: 4,
+        succeeded: r.media === "video" ? 2 : 1,
+      }[r.state] || 3,
+  }));
+  const visible = new Map(next.map((r) => [source(r), r]));
+  const removed = rows.some((r) => !visible.has(source(r)));
+  const previous = current;
+  const studio = $("navStudio").classList.contains("active");
+  const management = $("navManage").classList.contains("active");
+  enabled = data.enabled;
+  rows = next;
+  current = previous ? visible.get(source(previous)) : null;
+  for (const [key, draft] of drafts) {
+    if (!failed && draft.owner && !visible.has(draft.owner)) drafts.delete(key);
+    else if (failed) {
+      // Keep only the selection key while access cannot be verified.
+      if (draft.frame) {
+        draft.pendingFrame = { id: draft.frame.id, slot: draft.frame.slot };
+        draft.frame = undefined;
+      }
+    } else {
+      draft.frame = resolveImage(draft.frame ?? draft.pendingFrame);
+      delete draft.pendingFrame;
+    }
+  }
+  if (removed) {
+    const dialog = $("videoInfo");
+    dialog.close();
+    dialog.replaceChildren();
+    for (const video of document.querySelectorAll("video")) {
+      video.onerror = null;
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    }
+  }
+  if (studio && (removed || (!previous && !failed && lastCatalog === null))) {
+    if (previous && !current) {
+      mode = 0;
+      page("works");
+    } else edit(current, mode);
+  } else if (management) manage();
+  draw();
+  lastCatalog = failed ? null : snapshot;
+}
+
+async function refresh() {
+  checking?.abort();
+  const request = new AbortController();
+  checking = request;
+  const timeout = setTimeout(() => request.abort(), 4000);
+  $("worksRefreshBtn").disabled = true;
+  try {
+    const response = await fetch("/works", {
+      cache: "no-store",
+      signal: request.signal,
+    });
+    if (!response.ok) throw Error();
+    const data = await response.json();
+    if (checking !== request) return;
+    applyCatalog(data);
+    $("summary").textContent = "当前项目 · 只读";
+  } catch {
+    if (checking !== request) return;
+    applyCatalog({ works: [], enabled: [] }, true);
+    $("summary").textContent = "读取失败，请核对本地访问权限后刷新";
+  } finally {
+    clearTimeout(timeout);
+    if (checking === request) {
+      checking = null;
+      $("worksRefreshBtn").disabled = false;
+    }
+  }
+}
+function resolveImage(ref) {
+  return (
+    ref &&
+    rows.find(
+      (x) => !x.video && x.available && x.id === ref.id && x.slot === ref.slot,
+    )
+  );
+}
+function details(r) {
+  const dialog = $("videoInfo");
+  dialog.replaceChildren();
+  const row = el(dialog, "div", "vrow");
+  el(row, "h3", "", "任务详情");
+  button(row, "关闭", () => dialog.close(), "textAct");
+  const dl = el(dialog, "dl");
+  for (const [k, v] of [
+    ["任务", r.task],
+    ["调用编号", r.id],
+    ["媒体", r.video ? "视频" : "图片"],
+    ...(resolveImage(r.source)
+      ? [
+          [
+            r.video ? "原始首帧" : "编辑底图",
+            resolveImage(r.source).task + " · #" + (r.source.slot + 1),
+          ],
+        ]
+      : []),
+    ["状态", states[r.st]],
+    ["原件", r.available ? "第 " + (r.slot + 1) + " 份" : "暂不可用"],
+  ]) {
+    el(dl, "dt", "", k);
+    el(dl, "dd", "", v);
+  }
+  if (r.available)
+    button(
+      dialog,
+      "编辑草稿",
+      () => {
+        dialog.close();
+        edit(r);
+      },
+      "btn primary",
+    );
+  dialog.showModal();
+}
+function edit(
+  r = null,
+  m = r?.video ? (resolveImage(r.source) ? 3 : 2) : r ? 1 : 0,
+  frame = null,
+) {
+  current = r;
+  mode = m;
+  page("studio");
+  const video = m >= 2,
+    needsImage = m === 1 || m === 3;
+  pane.classList.toggle("videoDesk", video);
+  const key = [r?.id, r?.slot, m].join("/");
+  const d = drafts.get(key) || {
+    owner: r ? source(r) : null,
+    text: "",
+    frame: resolveImage(r?.source) || (m === 1 ? r : null),
+    sample: video && r ? -1 : 0,
+  };
+  drafts.set(key, d);
+  if (frame) d.frame = frame;
+  const rail = el(pane, "aside", "create-rail");
+  function tabs(parent, labels, index, fn) {
+    const group = el(parent, "div", "rail-mode-tabs");
+    labels.forEach((label, i) =>
+      button(
+        group,
+        label,
+        () => fn(i),
+        "rail-mode-tab" + (index === i ? " active" : ""),
+      ),
+    );
+  }
+  tabs(el(rail, "div", "rail-top"), ["图片", "视频"], +video, (i) => {
+    if (i !== +video) edit(null, i ? 2 : 0);
+  });
+  const form = el(rail, "div", "rail-scroll");
+  el(form, "strong", "", video ? "Muse Video" : "Muse Image");
+  tabs(
+    form,
+    video ? ["文生视频", "首帧生视频"] : ["文生图", "编辑图片"],
+    m % 2,
+    (i) => edit(r, (video ? 2 : 0) + i),
+  );
+  if (needsImage) {
+    const panel = el(form, "div", "frame"),
+      label = el(panel, "b", "", video ? "首帧" : "编辑底图"),
+      images = el(panel, "div", "sources");
+    for (const img of rows.filter((x) => !x.video && x.available)) {
+      const b = button(images, "", () => {
+        d.frame = img;
+        edit(r, m);
+      });
+      b.setAttribute("aria-pressed", img === d.frame);
+      b.title = img.task;
+      loadMedia(b, img);
+      el(b, "span", "", img.task);
+    }
+    if (!images.children.length) label.textContent += " · 暂无可用图片";
+  }
+  const writing = el(form, "div", "writing"),
+    line = el(writing, "div", "vrow");
+  el(line, "b", "", "提示词");
+  const expand = button(
+    line,
+    "全屏编辑",
+    () => {
+      expand.textContent = writing.classList.toggle("full")
+        ? "收起编辑"
+        : "全屏编辑";
+      box.focus();
+    },
+    "textAct",
+  );
+  const box = el(writing, "textarea", "input");
+  box.id = "promptBox";
+  box.placeholder = "描述画面、动作和光线…";
+  box.value = d.text;
+  box.oninput = () => (d.text = box.value);
+  box.onkeydown = (e) => {
+    if (e.key === "Escape" && writing.classList.contains("full"))
+      expand.click();
+  };
+  const footer = el(rail, "div", "actions");
+  let onVideo;
+  if (video) {
+    footer.append($("params").content.cloneNode(true));
+    onVideo = bindQuick(d);
+  }
+  const tools = el(footer, "div", "vrow");
+  el(tools, "span", "info", "本页草稿 · 自动提交关闭");
+  button(
+    tools,
+    "复制提示词",
+    async () => {
+      if (!box.value.trim()) return toast("请填写提示词");
+      try {
+        await navigator.clipboard.writeText(box.value);
+        toast("已复制");
+      } catch {
+        box.select();
+        toast("请手动复制");
+      }
+    },
+    "textAct",
+  );
+  button(
+    footer,
+    video ? "生成视频" : "生成图片",
+    null,
+    "btn primary",
+  ).disabled = true;
+  const stage = el(pane, "section", "studio-stage-pane"),
+    top = el(stage, "div", "stage-topbar");
+  el(
+    top,
+    "strong",
+    "stage-heading",
+    r?.task || (video ? "视频预览" : "图片预览"),
+  );
+  const actions = el(top, "div", "lineup");
+  if (r) {
+    if (!video)
+      button(actions, "用作首帧", () => edit(null, 3, r), "btn primary");
+    const parent = resolveImage(r.source);
+    if (parent) {
+      button(actions, video ? "查看首帧" : "查看底图", () => edit(parent));
+      if (!video)
+        button(actions, "原图对比", () =>
+          compareImages(canvas, parent, r, meta),
+        );
+    }
+    if (!video) {
+      const children = rows.filter(
+        (x) => x.available && resolveImage(x.source) === r,
+      );
+      if (children.length === 1)
+        button(actions, children[0].video ? "查看成片" : "查看改图", () =>
+          edit(children[0]),
+        );
+      if (children.length > 1)
+        button(actions, "关联作品 " + children.length, () => {
+          const dialog = $("videoInfo");
+          dialog.replaceChildren();
+          const row = el(dialog, "div", "vrow");
+          el(row, "h3", "", "关联作品");
+          button(row, "关闭", () => dialog.close(), "textAct");
+          for (const child of children)
+            button(dialog, child.task + " · #" + (child.slot + 1), () => {
+              dialog.close();
+              edit(child);
+            });
+          dialog.showModal();
+        });
+    }
+    button(actions, "任务详情", () => details(r));
+    const link = el(actions, "a", "btn", "下载");
+    link.href = source(r);
+    link.download = r.id + "-" + r.slot;
+  }
+  const canvas = el(stage, "div", "stage-canvas-box"),
+    meta = el(stage, "div", "info");
+  if (r) loadMedia(canvas, r, true, meta, onVideo);
+  else el(canvas, "div", "blank", "暂无成片，请选择已有作品");
+  const recent = el(stage, "section", video ? "recentRow" : ""),
+    row = el(recent, "div", "vrow");
+  el(row, "b", "", "最近作品");
+  button(
+    row,
+    "查看全部 →",
+    () => showMedia(video ? "video" : "image"),
+    "textAct",
+  );
+  const strip = el(recent, "div", video ? "recentVideo" : "film");
+  for (const item of rows.filter(
+    (x) => x.video === video && x.available && x.state === "succeeded",
+  )) {
+    const b = button(strip, "", () => edit(item), item === r ? "active" : "");
+    b.setAttribute("aria-pressed", item === r);
+    loadMedia(b, item);
+    el(b, "span", "", item.task);
+  }
+  if (!strip.children.length) el(strip, "span", "info", "暂无作品");
+}
+function compareImages(canvas, base, edited, meta) {
+  if (canvas.querySelector(".compare")) {
+    canvas.replaceChildren();
+    loadMedia(canvas, edited, true, meta);
+    return;
+  }
+  canvas.replaceChildren();
+  const group = el(canvas, "div", "compare");
+  loadMedia(group, edited, true);
+  const result = group.firstElementChild;
+  loadMedia(group, base, true);
+  const before = group.lastElementChild;
+  const divider = el(group, "i");
+  const slider = el(group, "input");
+  slider.type = "range";
+  slider.setAttribute("aria-label", "底图占比");
+  slider.oninput = () => {
+    before.style.clipPath =
+      "inset(0 " + (100 - slider.valueAsNumber) + "% 0 0)";
+    divider.style.left = slider.value + "%";
+  };
+  slider.oninput();
+  result.addEventListener("load", () => {
+    const ratio = result.naturalWidth / result.naturalHeight;
+    group.style.aspectRatio = String(ratio);
+    group.style.width = "min(100cqw," + ratio * 100 + "cqh)";
+  });
+  meta.textContent = "左侧底图 · 右侧改图 · 再点原图对比退出";
+}
+function showMedia(value) {
+  model.value = value;
+  statusIndex = 0;
+  clean = false;
+  search.value = "";
+  works();
+}
+function manage() {
+  page("manage");
+  const panel = el(pane, "section", "panel");
+  el(panel, "h3", "", "渠道管理");
+  el(panel, "p", "info", "本地授权状态 · 官网自动提交关闭");
+  for (const media of ["image", "video"]) {
+    const row = el(panel, "div", "rowM");
+    el(row, "b", "", media === "image" ? "Muse Image" : "Muse Video");
+    el(
+      row,
+      "span",
+      "info",
+      enabled.includes(media) ? "本地授权有效" : "未授权",
+    );
+    button(row, "查看记录", () => showMedia(media));
+  }
+}
+$("navWorks").onclick = works;
+$("navManage").onclick = manage;
+$("navStudio").onclick = () => edit(current, mode);
+$("goStudioBtn").onclick = () => edit(null, model.value === "video" ? 2 : 0);
+$("worksRefreshBtn").onclick = () => {
+  // A manual refresh also retries previews when the catalog is unchanged.
+  if (lastCatalog !== null) lastCatalog = undefined;
+  refresh();
+};
+$("worksCleanBtn").onclick = () => {
+  clean = !clean;
+  statusIndex = 0;
+  draw();
+};
+search.oninput = model.onchange = () => {
+  statusIndex = 0;
+  draw();
+};
+window.addEventListener("focus", refresh);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refresh();
+});
+setInterval(() => {
+  if (!document.hidden && !checking) refresh();
+}, 5000);
+refresh();

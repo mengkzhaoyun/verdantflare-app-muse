@@ -30,7 +30,7 @@ jobs:
           version=$(cat VERSION)
           [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           echo "name=muse-channel-$version" >> "$GITHUB_OUTPUT"
-          python -m pip install httpx==0.28.1
+          python -m pip install httpx==0.28.1 Pillow==12.3.0
           go mod download
           go mod verify
       - name: Build and test order core and channel
@@ -45,7 +45,7 @@ jobs:
           NAME: ${{ steps.package.outputs.name }}
         run: |
           git diff --exit-code
-          git archive --format=tar.gz --prefix="$NAME/" -o "$NAME.tar.gz" HEAD VERSION go.mod go.sum internal clients/python
+          git archive --format=tar.gz --prefix="$NAME/" -o "$NAME.tar.gz" HEAD VERSION go.mod go.sum cmd/muse internal clients/python
           sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
       - name: Check extracted package without workspace dependencies
         env:
@@ -56,7 +56,10 @@ jobs:
           sha256sum --check "$NAME.tar.gz.sha256"
           tar -xzf "$NAME.tar.gz" -C "$RUNNER_TEMP"
           cd "$RUNNER_TEMP/$NAME"
-          go test -mod=readonly -count=1 ./...
+          go build -mod=readonly -trimpath -o "$RUNNER_TEMP/muse" ./cmd/muse
+          python -I -B "$GITHUB_WORKSPACE/.github/check_workbench.py" "$RUNNER_TEMP/muse"
+          node --test internal/workbench/draft.test.mjs
+          MUSE_TEST_WORKBENCH_BIN="$RUNNER_TEMP/muse" go test -mod=readonly -count=1 ./...
           python -E -B -m unittest discover -s clients/python -v
       - uses: actions/upload-artifact@v4
         with:
