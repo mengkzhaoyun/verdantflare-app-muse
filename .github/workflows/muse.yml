@@ -61,10 +61,37 @@ jobs:
           node --test internal/workbench/draft.test.mjs
           MUSE_TEST_WORKBENCH_BIN="$RUNNER_TEMP/muse" go test -mod=readonly -count=1 ./...
           python -E -B -m unittest discover -s clients/python -v
+      - name: Build managed image from the verified package
+        env:
+          NAME: ${{ steps.package.outputs.name }}
+          GOWORK: 'off'
+          GOPROXY: 'off'
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: amd64
+          MUSE_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          version=$(cat VERSION)
+          image="muse:muse-v$version"
+          context="$RUNNER_TEMP/muse-image"
+          mkdir -p "$context/rootfs/data"
+          (cd "$RUNNER_TEMP/$NAME" && go build -mod=readonly -trimpath -buildvcs=false -o "$context/muse" ./cmd/muse)
+          docker build --network=none --platform linux/amd64 --file .github/managed.Dockerfile \
+            --label "org.opencontainers.image.version=$version" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag "$image" "$context"
+          python -I -B .github/check_image.py "$image"
+          docker image inspect --format '{{.Id}}' "$image" > "$NAME.image-id"
+          printf '%s\n' "$GITHUB_SHA" > "$NAME.commit"
+          docker save "$image" | gzip -n > "$NAME.image.tar.gz"
+          sha256sum "$NAME.image.tar.gz" > "$NAME.image.tar.gz.sha256"
+          sha256sum --check "$NAME.image.tar.gz.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.package.outputs.name }}
           path: |
             *.tar.gz
             *.tar.gz.sha256
+            *.image-id
+            *.commit
           if-no-files-found: error
