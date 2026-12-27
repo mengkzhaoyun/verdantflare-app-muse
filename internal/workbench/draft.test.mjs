@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import { createHash, webcrypto } from "node:crypto";
 
 const script = readFileSync(new URL("app.js", import.meta.url), "utf8");
 const controls = script.slice(0, script.indexOf("document.addEventListener"));
@@ -56,7 +57,7 @@ test("revoked sources leave only the authorized video draft", () => {
   const video = { id: "film", slot: 0, media: "video", state: "succeeded" };
   let redraws = 0, closed = 0, stopped = 0;
   const context = vm.createContext({
-    rows: [], current: null, enabled: [], mode: 3, drafts: new Map(),
+    window: {}, rows: [], current: null, enabled: [], mode: 3, drafts: new Map(),
     document: { querySelectorAll: () => [{
       pause() { stopped++; }, removeAttribute() {}, load() {},
     }] },
@@ -115,4 +116,52 @@ test("revoked sources leave only the authorized video draft", () => {
   assert.equal(draft.pendingFrame, undefined);
   context.applyCatalog(both);
   assert.equal(draft.frame, undefined);
+});
+
+test("Studio reads a verified blob once, drops late replies and refuses corruption", async () => {
+  const payload = Buffer.alloc(4500000, 33);
+  const hash = createHash("sha256").update(payload).digest("hex");
+  let requests = 0, corrupt = false, wait, release;
+  const request = async ({method, path, body}) => {
+    assert.equal(method, "POST");
+    assert.equal(path, "/v1/media");
+    requests++;
+    const {offset} = body;
+    if (wait) await wait;
+    return {status: 200, data: {size: payload.length, offset, mime:"video/mp4",
+      sha256: corrupt ? "0".repeat(64) : hash,
+      data: payload.subarray(offset, offset + 2097152).toString("base64")}};
+  };
+  const revoked = [];
+  const context = vm.createContext({
+    window: {$wujie: {props: {appSDK: {app: {request}}}}},
+    atob, crypto: webcrypto, Blob, URL: {
+      createObjectURL(blob) { assert.equal(blob.size, payload.length); return "blob:ok"; },
+      revokeObjectURL(url) { revoked.push(url); },
+    },
+  });
+  vm.runInContext(script.slice(script.indexOf("function source("), script.indexOf("function loadMedia(")), context);
+  const r = {id:"film", slot:0, video:true};
+  const node = {isConnected:true};
+  const pending = () => vm.runInContext("Array.from(mediaEntries.values())[0].pending", context);
+  context.attachMedia(node, r, "src");
+  context.attachMedia(node, r, "href");
+  await pending();
+  assert.equal(requests,3);
+  assert.equal(node.src,"blob:ok");
+  assert.equal(node.href,node.src);
+  context.discardMedia();
+  assert.deepEqual(revoked,["blob:ok"]);
+  corrupt = true;
+  context.attachMedia(node,r,"bad");
+  await assert.rejects(pending(), /Media unavailable/);
+  assert.equal(node.bad,undefined);
+  corrupt = false;
+  wait = new Promise(resolve => { release = resolve; });
+  context.attachMedia(node,r,"late");
+  const late = pending();
+  context.discardMedia();
+  release();
+  await assert.rejects(late, /expired/);
+  assert.equal(node.late,undefined);
 });

@@ -42,7 +42,7 @@ func Managed(db *core.Store, sc core.Scope, c Credentials) (management, executio
 			(len(r.Header.Values("X-Station-Id")) == 0 || single(r, "X-Station-Id") == c.Station) &&
 			(len(r.Header.Values("X-Project-Id")) == 0 || single(r, "X-Project-Id") == sc.Project)
 	}
-	ui := views(db, sc)
+	ui := studioRoutes(db, sc, views(db, sc))
 	management = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if !bearer(r, c.Management) || !identity(r) || single(r, "X-Station-Id") != c.Station || strings.TrimSpace(single(r, "X-Request-Id")) == "" {

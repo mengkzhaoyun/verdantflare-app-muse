@@ -194,6 +194,78 @@ function toast(text) {
 function source(r) {
   return "/original/" + encodeURIComponent(r.id) + "/" + r.slot;
 }
+const hosted = Boolean(window.$wujie);
+const mediaEntries = new Map();
+
+async function studioRequest(method, path, body) {
+  const app = window.$wujie?.props?.appSDK?.app;
+  if (!app?.request) throw Error("Studio unavailable");
+  const reply = await app.request({method, path, ...(body ? {body} : {})});
+  if (reply?.status !== 200) throw Error("Studio request failed");
+  return reply.data;
+}
+
+function discardMedia(visible) {
+  for (const [key, entry] of mediaEntries) {
+    if (!visible?.has(key)) {
+      mediaEntries.delete(key);
+      if (entry.url) URL.revokeObjectURL(entry.url);
+    }
+  }
+}
+
+async function fetchParts(r, key, entry) {
+  const active = () => mediaEntries.get(key) === entry;
+  const chunks = [];
+  let offset = 0, first;
+  do {
+    const part = await studioRequest("POST", "/v1/media", {
+      id: r.id, slot: r.slot, offset,
+    });
+    if (!active()) throw Error("Media expired");
+    first ??= part;
+    if (!Number.isSafeInteger(part.size) || part.size <= offset ||
+        part.offset !== offset || part.size !== first.size ||
+        part.sha256 !== first.sha256 || part.mime !== first.mime ||
+        !(r.video ? part.mime === "video/mp4" :
+          ["image/webp", "image/jpeg", "image/png"].includes(part.mime))) {
+      throw Error("Media mismatch");
+    }
+    const bytes = Uint8Array.from(atob(part.data), c => c.charCodeAt(0));
+    if (bytes.length !== Math.min(2 * 1024 * 1024, part.size - offset))
+      throw Error("Invalid part size");
+    chunks.push(bytes);
+    offset += bytes.length;
+  } while (offset < first.size);
+  const blob = new Blob(chunks, {type: first.mime});
+  const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+  const hex = Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, "0")).join("");
+  if (hex !== first.sha256 || !active()) throw Error("Media unavailable");
+  entry.url = URL.createObjectURL(blob);
+  return entry.url;
+}
+
+function attachMedia(node, r, attribute, suffix = "") {
+  const key = source(r);
+  if (!hosted) {
+    node[attribute] = key + suffix;
+    return;
+  }
+  let entry = mediaEntries.get(key);
+  if (!entry) {
+    entry = {};
+    mediaEntries.set(key, entry);
+    entry.pending = fetchParts(r, key, entry);
+  }
+  entry.pending.then(url => {
+    if (node.isConnected && mediaEntries.get(key) === entry)
+      node[attribute] = url + suffix;
+  }).catch(() => {
+    if (mediaEntries.get(key) === entry) mediaEntries.delete(key);
+    if (node.isConnected) node.onerror?.();
+  });
+}
+
 function loadMedia(parent, r, full = false, meta = null, onVideo = null) {
   const n = el(parent, r.video ? "video" : "img");
   if (r.video) {
@@ -228,7 +300,7 @@ function loadMedia(parent, r, full = false, meta = null, onVideo = null) {
     if (r.video) onVideo?.(w, h, n.duration);
   };
   n.onload = n.onloadedmetadata = dimensions;
-  n.src = source(r) + (r.video && !full ? "#t=0.1" : "");
+  attachMedia(n, r, "src", r.video && !full ? "#t=0.1" : "");
 }
 function page(name) {
   document
@@ -341,6 +413,7 @@ function applyCatalog(data, failed = false) {
       }[r.state] || 3,
   }));
   const visible = new Map(next.map((r) => [source(r), r]));
+  if (hosted) discardMedia(visible);
   const removed = rows.some((r) => !visible.has(source(r)));
   const previous = current;
   const studio = $("navStudio").classList.contains("active");
@@ -389,12 +462,21 @@ async function refresh() {
   const timeout = setTimeout(() => request.abort(), 4000);
   $("worksRefreshBtn").disabled = true;
   try {
-    const response = await fetch("/works", {
-      cache: "no-store",
-      signal: request.signal,
-    });
-    if (!response.ok) throw Error();
-    const data = await response.json();
+    let data;
+    if (hosted) {
+      data = await Promise.race([
+        studioRequest("GET", "/v1/works"),
+        new Promise((_, reject) =>
+          request.signal.addEventListener("abort", () => reject(Error("Aborted")), {once: true})),
+      ]);
+    } else {
+      const response = await fetch("/works", {
+        cache: "no-store",
+        signal: request.signal,
+      });
+      if (!response.ok) throw Error();
+      data = await response.json();
+    }
     if (checking !== request) return;
     applyCatalog(data);
     $("summary").textContent = "当前项目 · 只读";
@@ -611,7 +693,7 @@ function edit(
     }
     button(actions, "任务详情", () => details(r));
     const link = el(actions, "a", "btn", "下载");
-    link.href = source(r);
+    attachMedia(link, r, "href");
     link.download = r.id + "-" + r.slot;
   }
   const canvas = el(stage, "div", "stage-canvas-box"),
@@ -710,6 +792,14 @@ search.oninput = model.onchange = () => {
   draw();
 };
 window.addEventListener("focus", refresh);
+window.addEventListener("pagehide", () => {
+  if (hosted) {
+    checking?.abort();
+    checking = null;
+    applyCatalog({ works: [], enabled: [] }, true);
+    discardMedia();
+  }
+});
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) refresh();
 });
