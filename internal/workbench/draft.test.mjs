@@ -165,3 +165,82 @@ test("Studio reads a verified blob once, drops late replies and refuses corrupti
   await assert.rejects(late, /expired/);
   assert.equal(node.late,undefined);
 });
+
+function hostedSession() {
+  const revoked = [];
+  const nodes = {};
+  const session = vm.createContext({
+    window: {$wujie: {props: {appSDK: {app: {request: req => session.reply(req)}}}}},
+    AbortController, setTimeout, clearTimeout, rows: [], current: null, enabled: [],
+    mode: 3, drafts: new Map(), search: {value:"private"}, model: {value:"video"},
+    document: {querySelectorAll: () => []}, URL: {revokeObjectURL: url => revoked.push(url)},
+    $: id => nodes[id] ??= {classList:{contains: () => false}, close(){}, replaceChildren(){}},
+    draw(){}, page(name){ session.pageName = name; },
+  });
+  const part = (start, end) => script.slice(script.indexOf(start), script.indexOf(end));
+  vm.runInContext(part("function source(", "function loadMedia(") +
+    part("let checking;", "function details(") + "this.entries = mediaEntries;", session);
+  const frame = {id:"photo", slot:0, media:"image"};
+  const data = {enabled:["image","video"], works:[frame,{id:"movie",slot:0,media:"video"}]};
+  session.applyCatalog(data);
+  session.current = session.rows[1];
+  session.drafts.set("custom", {owner:null, text:"private", frame});
+  session.entries.set(session.source(frame), {url:"blob:photo"});
+  return {session, data, revoked, nodes};
+}
+
+test("Studio catalog denial drops drafts even after a transient outage", async () => {
+  for (const failure of [{status:403}, {status:401}, {status:410,data:{code:"DASHBOARD_SESSION_EXPIRED"}},
+    new Error("SESSION_EXPIRED"), new Error("DASHBOARD_DENIED"), {code:"UNAUTHENTICATED"}]) {
+    const {session, data, revoked} = hostedSession();
+    session.reply = () => ({status:503});
+    await session.refresh();
+    assert.equal(session.drafts.get("custom").pendingFrame.id, "photo");
+    assert.deepEqual(revoked, ["blob:photo"]);
+    session.reply = () => { if (failure.status) return failure; throw failure; };
+    await session.refresh();
+    assert.equal(session.drafts.size, 0);
+    assert.equal(session.pageName, "works");
+    assert.equal(session.search.value, "");
+    session.reply = () => ({status:200, data});
+    await session.refresh();
+    assert.equal(session.rows.length, 2);
+    assert.equal(session.drafts.size, 0);
+  }
+});
+
+test("Studio media denial invalidates an in-flight catalog but a missing original does not", async () => {
+  const {session, data, revoked, nodes} = hostedSession();
+  const movie = session.current;
+  const read = () => {
+    session.attachMedia({isConnected:true}, movie, "src");
+    return session.entries.get(session.source(movie)).pending;
+  };
+  session.reply = () => ({status:404});
+  await assert.rejects(read());
+  await Promise.resolve();
+  assert.equal(session.rows.length, 2);
+  let finish;
+  session.reply = req => req.method === "GET" ? new Promise(resolve => { finish = resolve; }) : {status:403};
+  const refresh = session.refresh();
+  await assert.rejects(read());
+  finish({status:200, data});
+  await refresh;
+  assert.deepEqual(revoked, ["blob:photo"]);
+  assert.equal(session.rows.length, 0);
+  assert.equal(session.drafts.size, 0);
+  assert.equal(nodes.worksRefreshBtn.disabled, false);
+});
+
+test("a delayed media rejection cannot clear a replacement session", async () => {
+  const {session, data} = hostedSession();
+  let finish;
+  session.reply = () => new Promise(resolve => { finish = resolve; });
+  session.attachMedia({isConnected:true}, session.current, "src");
+  const pending = session.entries.get(session.source(session.current)).pending;
+  session.applyCatalog({works:[], enabled:[]});
+  session.applyCatalog(data);
+  finish({status:403});
+  await assert.rejects(pending);
+  assert.equal(session.rows.length, 2);
+});

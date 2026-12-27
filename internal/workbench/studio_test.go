@@ -26,6 +26,24 @@ func TestStudioReadOnly(t *testing.T) {
 	c := Credentials{"station", key(), key(), key()}
 	ui, _, e := Managed(db, sc, c)
 	check(t, e)
+	// Studio forwards a denied request only when it carries a JSON error code.
+	for _, endpoint := range []struct{ method, path string }{
+		{"GET", "/v1/works"}, {"POST", "/v1/media"},
+	} {
+		req := httptest.NewRequest(endpoint.method, endpoint.path, nil)
+		req.Header.Set("Authorization", "Bearer "+c.Management)
+		req.Header.Set("X-Station-Id", c.Station)
+		req.Header.Set("X-User-Id", "other")
+		req.Header.Set("X-Request-Id", "denied")
+		req.Header.Set("X-Organization-Id", sc.Org)
+		rr := httptest.NewRecorder()
+		ui.ServeHTTP(rr, req)
+		if rr.Code != 403 || rr.Header().Get("Content-Type") != "application/json" ||
+			rr.Header().Get("Cache-Control") != "no-store" ||
+			strings.TrimSpace(rr.Body.String()) != `{"code":"DASHBOARD_DENIED"}` {
+			t.Fatalf("%s: invalid Studio denial response", endpoint.path)
+		}
+	}
 	read := func(path, body string, status int) []byte {
 		t.Helper()
 		method := "GET"

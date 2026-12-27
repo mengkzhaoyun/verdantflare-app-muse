@@ -46,7 +46,9 @@ func Managed(db *core.Store, sc core.Scope, c Credentials) (management, executio
 	management = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if !bearer(r, c.Management) || !identity(r) || single(r, "X-Station-Id") != c.Station || strings.TrimSpace(single(r, "X-Request-Id")) == "" {
-			http.Error(w, "forbidden", 403)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte(`{"code":"DASHBOARD_DENIED"}`))
 			return
 		}
 		ui.ServeHTTP(w, r)

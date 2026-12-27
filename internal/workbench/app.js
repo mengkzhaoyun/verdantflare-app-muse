@@ -201,8 +201,19 @@ async function studioRequest(method, path, body) {
   const app = window.$wujie?.props?.appSDK?.app;
   if (!app?.request) throw Error("Studio unavailable");
   const reply = await app.request({method, path, ...(body ? {body} : {})});
-  if (reply?.status !== 200) throw Error("Studio request failed");
+  if (reply?.status !== 200) {
+    throw Object.assign(Error("Studio request failed"), {
+      status: reply?.status, code: reply?.data?.code,
+    });
+  }
   return reply.data;
+}
+
+function lostAccess(error) {
+  const fatal = ["DASHBOARD_DENIED", "DASHBOARD_SESSION_EXPIRED", "SESSION_EXPIRED",
+    "UNAUTHENTICATED", "APP_STOPPED", "INVALID_DASHBOARD_BINDING", "DASHBOARD_UNSUPPORTED"];
+  return [401, 403].includes(error?.status) ||
+    fatal.includes(error?.code) || fatal.includes(error?.message);
 }
 
 function discardMedia(visible) {
@@ -255,7 +266,10 @@ function attachMedia(node, r, attribute, suffix = "") {
   if (!entry) {
     entry = {};
     mediaEntries.set(key, entry);
-    entry.pending = fetchParts(r, key, entry);
+    entry.pending = fetchParts(r, key, entry).catch(error => {
+      if (mediaEntries.get(key) === entry && lostAccess(error)) clearSession();
+      throw error;
+    });
   }
   entry.pending.then(url => {
     if (node.isConnected && mediaEntries.get(key) === entry)
@@ -396,6 +410,20 @@ function draw() {
 let checking;
 let lastCatalog;
 
+function clearSession() {
+  // A media request may lose access while an older catalog is still in flight.
+  checking?.abort();
+  checking = null;
+  $("worksRefreshBtn").disabled = false;
+  discardMedia();
+  drafts.clear();
+  search.value = "";
+  mode = 0;
+  page("works");
+  applyCatalog({works: [], enabled: []});
+  $("summary").textContent = "访问已失效，请核对权限后刷新";
+}
+
 function applyCatalog(data, failed = false) {
   const snapshot = JSON.stringify(data);
   if (snapshot === lastCatalog) return;
@@ -474,14 +502,15 @@ async function refresh() {
         cache: "no-store",
         signal: request.signal,
       });
-      if (!response.ok) throw Error();
+      if (!response.ok) throw Object.assign(Error(), {status: response.status});
       data = await response.json();
     }
     if (checking !== request) return;
     applyCatalog(data);
     $("summary").textContent = "当前项目 · 只读";
-  } catch {
+  } catch (error) {
     if (checking !== request) return;
+    if (lostAccess(error)) return clearSession();
     applyCatalog({ works: [], enabled: [] }, true);
     $("summary").textContent = "读取失败，请核对本地访问权限后刷新";
   } finally {
