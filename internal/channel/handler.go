@@ -27,6 +27,8 @@ type Handler struct {
 	RequireCurrentGrant bool
 	Store               *core.Store
 	Authenticate        func(*http.Request) (Principal, error)
+	// EnabledModel reports the host catalog, independently of order admission.
+	EnabledModel func(Principal, string, string) bool
 	// Admit is unset in production until the channel is ready.
 	Admit func(Principal, core.Request) bool
 	// ResolveInput handles mixed-domain hosts. Never combine it with legacy resolvers.
@@ -89,6 +91,7 @@ func send(w http.ResponseWriter, c core.Call) {
 
 func (h Handler) Routes() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/budget", h.budget)
 	mux.HandleFunc("POST /v1/calls", h.create)
 	mux.HandleFunc("GET /v1/calls/{id}", h.get)
 	mux.HandleFunc("GET /v1/calls/{id}/{part}", func(w http.ResponseWriter, r *http.Request) {

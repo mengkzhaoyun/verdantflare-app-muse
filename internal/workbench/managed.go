@@ -27,6 +27,11 @@ func bearer(r *http.Request, token string) bool {
 // Managed binds the installation to one personal project. Studio sends a
 // station identity, while each domain service must supply the exact project.
 func Managed(db *core.Store, sc core.Scope, c Credentials) (management, execution http.Handler, err error) {
+	return ManagedWithBudget(db, sc, c, "", "")
+}
+
+// ManagedWithBudget optionally accepts separate, price-only domain identities.
+func ManagedWithBudget(db *core.Store, sc core.Scope, c Credentials, imageBudget, videoBudget string) (management, execution http.Handler, err error) {
 	if db == nil || strings.TrimSpace(c.Station) == "" || sc.Org == "" || sc.Project == "" || sc.User == "" {
 		return nil, nil, errors.New("missing installation scope")
 	}
@@ -34,6 +39,15 @@ func Managed(db *core.Store, sc core.Scope, c Credentials) (management, executio
 	for _, key := range []string{c.Management, c.Image, c.Video} {
 		if len(key) < 32 || strings.ContainsAny(key, " \t\r\n") || seen[key] {
 			return nil, nil, errors.New("three distinct service credentials required")
+		}
+		seen[key] = true
+	}
+	for _, key := range []string{imageBudget, videoBudget} {
+		if key == "" {
+			continue
+		}
+		if len(key) < 32 || strings.ContainsAny(key, " \t\r\n") || seen[key] {
+			return nil, nil, errors.New("invalid budget credential")
 		}
 		seen[key] = true
 	}
@@ -55,13 +69,17 @@ func Managed(db *core.Store, sc core.Scope, c Credentials) (management, executio
 	})
 	auth := func(r *http.Request) (channel.Principal, error) {
 		if identity(r) && single(r, "X-Project-Id") == sc.Project {
+			imageKey, videoKey := c.Image, c.Video
+			if r.URL.Path == "/v1/budget" {
+				imageKey, videoKey = imageBudget, videoBudget
+			}
 			switch single(r, "X-Caller-Id") {
 			case "image-mcp":
-				if bearer(r, c.Image) {
+				if imageKey != "" && bearer(r, imageKey) {
 					return channel.Principal{Scope: sc, Media: core.Image}, nil
 				}
 			case "video-mcp":
-				if bearer(r, c.Video) {
+				if videoKey != "" && bearer(r, videoKey) {
 					return channel.Principal{Scope: sc, Media: core.Video}, nil
 				}
 			}

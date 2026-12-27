@@ -13,10 +13,10 @@ import (
 )
 
 func serveManaged(ctx context.Context, db *core.Store, sc core.Scope) error {
-	management, execution, err := workbench.Managed(db, sc, workbench.Credentials{
+	management, execution, err := workbench.ManagedWithBudget(db, sc, workbench.Credentials{
 		Station: os.Getenv("MUSE_STATION"), Management: os.Getenv("MUSE_MANAGEMENT_TOKEN"),
 		Image: os.Getenv("MUSE_IMAGE_TOKEN"), Video: os.Getenv("MUSE_VIDEO_TOKEN"),
-	})
+	}, os.Getenv("MUSE_IMAGE_BUDGET_TOKEN"), os.Getenv("MUSE_VIDEO_BUDGET_TOKEN"))
 	if err != nil {
 		return err
 	}
