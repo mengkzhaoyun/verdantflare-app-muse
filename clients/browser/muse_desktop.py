@@ -1,0 +1,225 @@
+"""One installation, one operator. No provider submission or credential API."""
+from contextlib import suppress
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import socket
+import socketserver
+import subprocess
+import time
+from http.server import BaseHTTPRequestHandler
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+PROXY = "http://openclash.openclash.svc.cluster.local:1082"
+HOME = "https://muse.ai/"
+CONTROL = Path("/run/muse/control.sock")
+SCOPE = re.compile("[0-9a-f]{64}")
+
+
+def reachable():
+    proxy = urlsplit(PROXY)
+    try:
+        with socket.create_connection((proxy.hostname, proxy.port), timeout=2):
+            return True
+    except OSError:
+        return False
+
+
+class Viewer:
+    def __init__(self):
+        self.x = self.browser = self.driver = None
+
+    def running(self):
+        return self.x is not None and self.x.poll() is None and bool(self.browser and self.browser.pages)
+
+    def start(self, profile):
+        from playwright.sync_api import sync_playwright
+        self.x = subprocess.Popen([
+            "/usr/bin/Xvnc", ":1", "-geometry", "1600x900", "-depth", "24",
+            "-nolisten", "tcp", "-interface", "0.0.0.0", "-websocketPort", "48083",
+            "-publicIP", "127.0.0.1", "-httpd", "/usr/share/kasmvnc/www",
+            "-DisableBasicAuth", "1", "-sslOnly", "0", "-SecurityTypes", "None",
+            "-rfbport", "-1", "-FrameRate", "24", "-SendCutText", "0", "-AcceptCutText", "0",
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(50):
+            if self.x.poll() is not None:
+                raise RuntimeError("display")
+            if Path("/tmp/.X11-unix/X1").exists():
+                break
+            time.sleep(.05)
+        self.driver = sync_playwright().start()
+        self.browser = self.driver.chromium.launch_persistent_context(
+            str(profile), executable_path="/usr/bin/chromium", headless=False,
+            no_viewport=True, timeout=6000, accept_downloads=False,
+            proxy={"server": PROXY, "bypass": "<-loopback>"},
+            args=["--kiosk", "--no-first-run", "--disable-quic",
+                  "--disable-background-networking", "--disable-sync",
+                  "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"])
+        page = self.browser.pages[0]
+        response = page.goto(HOME, wait_until="commit", timeout=7000)
+        if response is None or response.status >= 500:
+            raise RuntimeError("navigation")
+
+    def address(self):
+        # Read only an email exposed by the visible account/settings UI.
+        # Never inspect login inputs, cookies, local storage or private app state.
+        pages = self.browser.pages
+        if len(pages) != 1 or urlsplit(pages[0].url).netloc != "muse.ai" or not pages[0].url.startswith(HOME):
+            return None
+        page = pages[0]
+        addresses = set()
+        panels = page.locator('[role=dialog]:visible, [role=menu]:visible, [aria-label="Account"]:visible, [aria-label="账号"]:visible')
+        for panel in panels.all()[:6]:
+            text = panel.inner_text(timeout=500)
+            if not re.search(r"账号|帐户|账户|设置|退出登录|Account|Settings|Log out|Sign out", text, re.I):
+                continue
+            for line in text.splitlines():
+                if re.fullmatch(r"[a-zA-Z0-9_.+%-]+@[a-zA-Z0-9.-]+[.][a-zA-Z]{2,}", line.strip()):
+                    addresses.add(line.strip().lower())
+        return addresses.pop() if len(addresses) == 1 and page.url.startswith(HOME) else None
+
+    def stop(self):
+        for obj, action in ((self.browser, "close"), (self.driver, "stop")):
+            if obj:
+                with suppress(Exception):
+                    getattr(obj, action)()
+        if self.x and self.x.poll() is None:
+            self.x.terminate()
+            try:
+                self.x.wait(3)
+            except subprocess.TimeoutExpired:
+                self.x.kill()
+                self.x.wait()
+        self.x = self.driver = self.browser = None
+
+
+class Controller:
+    def __init__(self, root, viewer, probe=reachable):
+        self.root, self.viewer, self.probe = root, viewer, probe
+        self.session = self.mask = self.candidate = ""
+        self.revision = str(uuid4())
+        self.state, self.checked, self.last, self.online = "idle", 0, 0, False
+        self.scope = None
+
+    def close(self, state="idle"):
+        self.viewer.stop()
+        self.session = self.candidate = ""
+        self.state = state
+        self.revision = str(uuid4())
+
+    def expire(self):
+        if self.session and (time.monotonic() - self.last > 900 or not self.viewer.running()):
+            self.close()
+
+    def observe(self, action, folder):
+        address = self.viewer.address()
+        if not address:
+            self.state, self.mask, self.candidate = "verify", "", ""
+            return
+        binding = folder / "binding.json"
+        if binding.exists():
+            saved = json.loads(binding.read_text())
+            salt = saved["salt"]
+        else:
+            saved = None
+            salt = self.salt
+        fp = hmac.new(bytes.fromhex(salt), address.encode(), hashlib.sha256).hexdigest()
+        self.mask = address[0] + "***@" + address.split("@")[1][0] + "***"
+        if saved:
+            if not hmac.compare_digest(fp, saved["fingerprint"]):
+                self.state, self.candidate = "mismatch", ""
+                return
+        elif action == "confirm" and hmac.compare_digest(self.candidate, fp):
+            with binding.open("x") as out:
+                json.dump(dict(salt=salt, fingerprint=fp), out)
+                out.flush()
+                os.fsync(out.fileno())
+        else:
+            self.candidate, self.state = fp, "confirm"
+            return
+        self.state, self.checked, self.candidate = "verified", int(time.time()), ""
+
+    def handle(self, action, data):
+        scope = data.get("scope")
+        if not isinstance(scope, str) or not SCOPE.fullmatch(scope) or self.scope not in (None, scope):
+            return 403, {}
+        self.scope = scope
+        folder = self.root / scope
+        self.expire()
+        if action != "status":
+            if data.get("revision") != self.revision or data.get("session_id") != self.session:
+                return 409, {}
+            if action == "open":
+                if self.session:
+                    return 409, {}
+                self.online = self.probe()
+                if not self.online:
+                    self.state = "offline"
+                else:
+                    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    self.salt = secrets.token_hex(32)
+                    self.viewer.start(folder / "profile")
+                    self.session, self.revision = str(uuid4()), str(uuid4())
+                    self.state, self.mask = "login", ""
+                    self.last = time.monotonic()
+            elif not self.session:
+                return 409, {}
+            elif action == "close":
+                self.close("idle")
+            elif action in ("check", "confirm"):
+                if action == "confirm" and self.state != "confirm":
+                    return 409, {}
+                self.online = self.probe()
+                if not self.online:
+                    self.close("offline")
+                else:
+                    self.observe(action, folder)
+                    self.revision = str(uuid4())
+            else:
+                return 400, {}
+        return 200, dict(open=bool(self.session), session_id=self.session, state=self.state,
+                         revision=self.revision, proxy=self.online, mask=self.mask, checked_at=self.checked)
+
+
+class Request(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        owner = self.server.owner
+        try:
+            size = int(self.headers["Content-Length"])
+            if not 0 < size <= 512:
+                raise ValueError()
+            code, value = owner.handle(self.path[1:], json.loads(self.rfile.read(size)))
+        except Exception:
+            owner.close("unavailable")
+            code, value = 503, {}
+        body = json.dumps(value).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    os.environ.update(HOME="/tmp", DISPLAY=":1")
+    CONTROL.unlink(missing_ok=True)
+    signal.signal(signal.SIGTERM, lambda *_: exit(0))
+    with socketserver.UnixStreamServer(str(CONTROL), Request) as server:
+        server.timeout = 2
+        server.owner = Controller(Path("/profiles"), Viewer())
+        try:
+            while True:
+                server.handle_request()
+                server.owner.expire()
+        finally:
+            server.owner.close()

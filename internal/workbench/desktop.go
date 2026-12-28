@@ -1,0 +1,110 @@
+package workbench
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"regexp"
+	"time"
+
+	"github.com/verdantflarehub/verdantflare-app-muse/internal/core"
+)
+
+func desktopSocket() string {
+	if os.Getenv("MUSE_DESKTOP") == "enabled" {
+		return "/run/muse/control.sock"
+	}
+	return ""
+}
+
+var sessionID = regexp.MustCompile("^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$")
+
+type desktopState struct {
+	Open     bool   `json:"open"`
+	Session  string `json:"session_id"`
+	Revision string `json:"revision"`
+	State    string `json:"state"`
+	Proxy    bool   `json:"proxy"`
+	Mask     string `json:"mask,omitempty"`
+	Checked  int64  `json:"checked_at,omitempty"`
+}
+
+// Only the already authenticated Studio management mux can reach the local
+// browser controller. Never forward request headers, URLs or arbitrary bodies.
+func desktopRoutes(mux *http.ServeMux, sc core.Scope, socket string) {
+	if socket == "" {
+		return
+	}
+	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	}}
+	client := &http.Client{Transport: transport, Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	identity, _ := json.Marshal([]string{sc.Org, sc.User, sc.Project})
+	scope := fmt.Sprintf("%x", sha256.Sum256(identity))
+	for path, act := range map[string]string{"GET /v1/desktop": "status", "POST /v1/desktop/open": "open", "POST /v1/desktop/check": "check", "POST /v1/desktop/confirm": "confirm", "POST /v1/desktop/close": "close"} {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fail := func(status int, code string) {
+				w.WriteHeader(status)
+				json.NewEncoder(w).Encode(map[string]string{"code": code})
+			}
+			if r.URL.RawQuery != "" || r.Method == "HEAD" {
+				fail(400, "INVALID_REQUEST")
+				return
+			}
+			var q struct {
+				Revision string `json:"revision"`
+				Session  string `json:"session_id"`
+			}
+			if act != "status" {
+				decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 512))
+				decoder.DisallowUnknownFields()
+				if decoder.Decode(&q) != nil || decoder.Decode(new(any)) != io.EOF || !sessionID.MatchString(q.Revision) ||
+					(act == "open" && q.Session != "") || (act != "open" && !sessionID.MatchString(q.Session)) {
+					fail(400, "INVALID_REQUEST")
+					return
+				}
+			}
+			data, _ := json.Marshal(map[string]string{"scope": scope, "revision": q.Revision, "session_id": q.Session})
+			req, err := http.NewRequestWithContext(r.Context(), "POST", "http://controller/"+act, bytes.NewReader(data))
+			if err != nil {
+				fail(503, "DESKTOP_UNAVAILABLE")
+				return
+			}
+			res, err := client.Do(req)
+			if err != nil {
+				fail(503, "DESKTOP_UNAVAILABLE")
+				return
+			}
+			defer res.Body.Close()
+			if res.StatusCode == 409 {
+				fail(409, "DESKTOP_CHANGED")
+				return
+			}
+			if res.StatusCode == 403 {
+				fail(403, "DASHBOARD_DENIED")
+				return
+			}
+			var st desktopState
+			dec := json.NewDecoder(io.LimitReader(res.Body, 2048))
+			if res.StatusCode != 200 || dec.Decode(&st) != nil || dec.Decode(new(any)) != io.EOF || !sessionID.MatchString(st.Revision) ||
+				(st.Open && !sessionID.MatchString(st.Session)) || (!st.Open && st.Session != "") {
+				fail(503, "DESKTOP_UNAVAILABLE")
+				return
+			}
+			switch st.State {
+			case "idle", "login", "verify", "confirm", "verified", "mismatch", "offline", "unavailable":
+			default:
+				fail(503, "DESKTOP_UNAVAILABLE")
+				return
+			}
+			json.NewEncoder(w).Encode(st)
+		})
+	}
+}

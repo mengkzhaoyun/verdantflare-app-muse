@@ -10,11 +10,12 @@ import (
 	"github.com/verdantflarehub/verdantflare-app-muse/internal/core"
 )
 
-const studioVersion = "0.1.7"
+const studioVersion = "0.1.8"
 const partSize = 2 << 20
 
 func studioRoutes(db *core.Store, sc core.Scope, local http.Handler) http.Handler {
 	mux := http.NewServeMux()
+	desktopRoutes(mux, sc, desktopSocket())
 	files := map[string]string{}
 	for name, mime := range map[string]string{"index.html": "text/html", "app.js": "text/javascript", "app.css": "text/css"} {
 		data, err := assets.ReadFile(name)

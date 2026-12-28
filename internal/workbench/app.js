@@ -785,10 +785,82 @@ function showMedia(value) {
   search.value = "";
   works();
 }
+function desktopPanel(panel) {
+  const box = el(panel, "section", "desktop-account");
+  const summary = el(box, "div", "desktop-summary");
+  const title = el(summary, "b", "", "Muse 账号");
+  const detail = el(summary, "span", "info", "正在核对远程桌面…");
+  detail.setAttribute("role", "status");
+  const actions = el(box, "div", "desktop-actions");
+  let current, busy = false;
+  const viewer = "/apps/muse/desktop/";
+  function openViewer() {
+    const popup = window.open(viewer, "_blank", "noopener");
+    return popup;
+  }
+  function render(data) {
+    current = data;
+    actions.replaceChildren();
+    const messages = {
+      idle: data.checked_at ? "已保留登录资料，打开桌面后重新核验" : "首次登录请在远程桌面完成验证",
+      login: "登录后打开官网账号设置，保持邮箱可见，再检查登录",
+      verify: "未识别唯一账号，请打开官网账号设置并保持邮箱可见",
+      confirm: "请核对脱敏邮箱，确认后绑定当前账号",
+      verified: "登录已核验，图片和视频执行资格待验证",
+      mismatch: "账号与原绑定不符，请切回原账号",
+      offline: "内部代理不可用，已暂停连接",
+      unavailable: "远程桌面不可用，请稍后重试",
+    };
+    title.textContent = "Muse 账号" + (data.mask ? " · " + data.mask : "");
+    const proxy = data.proxy ? "上次代理检查通过" : "登录前检查代理";
+    detail.textContent = [messages[data.state] || "状态待核实", proxy,
+      data.checked_at ? "上次核验 " + new Date(data.checked_at * 1000).toLocaleString() : ""].filter(Boolean).join(" · ");
+    if (!data.open) {
+      button(actions, data.checked_at ? "打开桌面" : "登录 Muse", () => run("open"), "btn primary");
+    } else {
+      button(actions, "打开桌面", openViewer);
+      const confirming = data.state === "confirm";
+      button(actions, confirming ? "确认绑定" : "检查登录", () => run(confirming ? "confirm" : "check"), "btn primary");
+      button(actions, "结束接管", () => run("close"));
+    }
+    button(actions, "刷新", () => run("status"), "btn sm");
+  }
+  async function run(action) {
+    if (busy || !box.isConnected) return;
+    busy = true;
+    for (const node of actions.children) node.disabled = true;
+    const popup = action === "open" ? window.open("about:blank", "_blank") : null;
+    if (popup) popup.opener = null;
+    if (action === "open") detail.textContent = "正在通过内部代理启动专属浏览器…";
+    try {
+      const data = action === "status"
+        ? await studioRequest("GET", "/v1/desktop")
+        : await studioRequest("POST", "/v1/desktop/" + action,
+          {revision: current.revision, session_id: current.session_id});
+      if (!box.isConnected) { popup?.close(); return; }
+      render(data);
+      if (popup && !popup.closed && data.open) popup.location.replace(viewer);
+      else popup?.close();
+    } catch (err) {
+      popup?.close();
+      if (!box.isConnected) return;
+      title.textContent = "Muse 账号";
+      actions.replaceChildren();
+      detail.textContent = lostAccess(err) ? "管理权限已失效" :
+        err.status === 409 ? "桌面会话已变化，请刷新" : "无法连接远程桌面，请检查服务和代理";
+      if (!lostAccess(err)) button(actions, "刷新", () => run("status"));
+    } finally {
+      busy = false;
+    }
+  }
+  run("status");
+}
+
 function manage() {
   page("manage");
   const panel = el(pane, "section", "panel");
   el(panel, "h3", "", "渠道管理");
+  if (hosted) desktopPanel(panel);
   el(panel, "p", "info", "本地授权状态 · 官网自动提交关闭");
   for (const media of ["image", "video"]) {
     const row = el(panel, "div", "rowM");

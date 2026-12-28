@@ -1270,3 +1270,20 @@ body {
 .compare input {
   z-index: 1;
 }
+
+.desktop-account, .desktop-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.desktop-account {
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  margin: 14px 0;
+  padding: 16px;
+}
+.desktop-summary { flex: 1 1 280px; min-width: 0; overflow-wrap: anywhere; }
+.desktop-summary .info { display: block; margin-top: 6px; line-height: 1.6; }
+.desktop-actions { gap: 8px; }
