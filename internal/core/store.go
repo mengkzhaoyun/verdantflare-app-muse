@@ -243,6 +243,14 @@ func (s *Store) SetGrant(ctx context.Context, org, account string, m Media, on b
 		if err != nil || on {
 			return err
 		}
+		// A committed manifest proves generation has ended. Revocation
+		// prevents the reader from recording an interrupted transfer, so
+		// release that slot here without touching running or unknown jobs.
+		if _, err = tx.ExecContext(ctx, `UPDATE calls SET state=?,reason='collection_failed'
+ WHERE account=? AND media=? AND state=? AND accepted=1 AND job<>''
+ AND EXISTS (SELECT 1 FROM outputs WHERE call_id=calls.id)`, Incomplete, account, m, Collecting); err != nil {
+			return err
+		}
 		_, err = tx.Exec("UPDATE calls SET state='cancelled',accepted=0,reason='revoked' WHERE account=? AND media=? AND state='queued'", account, m)
 		if err == nil && m == Image {
 			_, err = tx.ExecContext(ctx, `UPDATE calls SET state='cancelled',accepted=0,reason='revoked'
