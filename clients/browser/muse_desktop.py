@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
+import threading
 import signal
 import socket
 import socketserver
@@ -31,9 +33,66 @@ def reachable():
         return False
 
 
+class WindowFit:
+    """Follow Xvnc's actual framebuffer, including reconnects and rotation."""
+
+    def __init__(self):
+        from Xlib import X
+        from Xlib.display import Display
+        self.display = Display()
+        self.root = self.display.screen().root
+        self.done = threading.Event()
+        try:
+            self.root.change_attributes(event_mask=X.StructureNotifyMask)
+            self.display.sync()
+            # Only the kiosk exists at startup. Never resize transient dialogs.
+            deadline = time.monotonic() + 2
+            while True:
+                self.window = next((w for w in self.root.query_tree().children
+                                    if w.get_attributes().map_state == X.IsViewable
+                                    and (w.get_wm_class() or ("", ""))[-1] == "MuseLogin"), None)
+                if self.window is not None:
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Muse login window did not appear")
+                time.sleep(.05)
+            self.fit()
+            self.thread = threading.Thread(target=self.watch, daemon=True)
+            self.thread.start()
+        except BaseException:
+            self.display.close()
+            raise
+
+    def fit(self):
+        screen = self.root.get_geometry()
+        self.window.configure(x=0, y=0, width=screen.width, height=screen.height)
+        self.display.sync()
+
+    def watch(self):
+        from Xlib import X
+        from Xlib.error import ConnectionClosedError
+        try:
+            while not self.done.is_set():
+                if not self.display.pending_events() and not select.select([self.display], [], [], .25)[0]:
+                    continue
+                changed = False
+                while self.display.pending_events():
+                    changed |= self.display.next_event().type == X.ConfigureNotify
+                if changed:
+                    self.fit()
+        except (ConnectionClosedError, OSError):
+            return
+
+    def close(self):
+        self.done.set()
+        self.thread.join(timeout=1)
+        with suppress(Exception):
+            self.display.close()
+
+
 class Viewer:
     def __init__(self):
-        self.x = self.browser = self.driver = None
+        self.x = self.browser = self.driver = self.fit = None
 
     def running(self):
         return self.x is not None and self.x.poll() is None and bool(self.browser and self.browser.pages)
@@ -58,9 +117,11 @@ class Viewer:
             str(profile), executable_path="/usr/bin/chromium", headless=False,
             no_viewport=True, timeout=6000, accept_downloads=False,
             proxy={"server": PROXY, "bypass": "<-loopback>"},
-            args=["--kiosk", "--no-first-run", "--disable-quic",
+            args=["--kiosk", "--class=MuseLogin", "--window-position=0,0",
+                  "--window-size=1600,900", "--no-first-run", "--disable-quic",
                   "--disable-background-networking", "--disable-sync",
                   "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"])
+        self.fit = WindowFit()
         page = self.browser.pages[0]
         response = page.goto(HOME, wait_until="commit", timeout=7000)
         if response is None or response.status >= 500:
@@ -85,6 +146,9 @@ class Viewer:
         return addresses.pop() if len(addresses) == 1 and page.url.startswith(HOME) else None
 
     def stop(self):
+        if self.fit:
+            self.fit.close()
+            self.fit = None
         for obj, action in ((self.browser, "close"), (self.driver, "stop")):
             if obj:
                 with suppress(Exception):

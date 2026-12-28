@@ -11,6 +11,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     test -x /usr/bin/Xvnc && test -f /usr/share/kasmvnc/www/index.html
 COPY requirements.txt /opt/requirements.txt
 RUN python3 -m venv /opt/browser && /opt/browser/bin/pip install --no-cache-dir -r /opt/requirements.txt
+COPY brand_desktop.py index.html /opt/branding/
+RUN python3 /opt/branding/brand_desktop.py /usr/share/kasmvnc/www /opt/branding/index.html
 COPY muse_desktop.py /opt/muse_desktop.py
 COPY --chmod=0555 muse /muse
 USER 65532:65532
