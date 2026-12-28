@@ -65,13 +65,14 @@ class Orders:
         self._id(data.get("call_id"))
         return data
 
-    def _intent(self, *, task, key, account, model, operation, parameters):
+    @classmethod
+    def _intent(cls, *, task, key, account, model, operation, parameters):
         # Order identifiers and digest only. The domain retains the original request.
         payload = json.dumps(parameters, sort_keys=True, separators=(",", ":"),
                              ensure_ascii=False, allow_nan=False).encode()
-        return dict(schema_version=1, domain_task_id=self._id(task),
-                    idempotency_key=self._id(key), channel_account_id=self._id(account),
-                    model_id=self._id(model), operation=self._id(operation),
+        return dict(schema_version=1, domain_task_id=cls._id(task),
+                    idempotency_key=cls._id(key), channel_account_id=cls._id(account),
+                    model_id=cls._id(model), operation=cls._id(operation),
                     input_sha256=sha256(payload).hexdigest())
 
     def recover(self, *, task, key, account, model, operation, parameters):
@@ -89,7 +90,18 @@ class Orders:
         # A missing reply never authorizes a second POST.
         try:
             response = self.client.post("/v1/calls", json=body, follow_redirects=False)
-        except httpx.TransportError:
+        except (httpx.TransportError, httpx.DecodingError):
+            return self.by_key(key, expected=body)
+        if response.status_code == 503:
+            # The host explicitly rejects admission before enqueue. A proxy
+            # can independently replace a committed response with a 503.
+            try:
+                error = response.json(object_pairs_hook=_unique_fields)
+            except ValueError:
+                error = None
+            if (isinstance(error, dict) and type(error.get("schema_version")) is int
+                    and error == {"schema_version": 1, "error": {"code": "channel_unavailable"}}):
+                response.raise_for_status()
             return self.by_key(key, expected=body)
         if response.status_code in (408, 500, 502, 504):
             return self.by_key(key, expected=body)
@@ -117,6 +129,9 @@ class Orders:
                                              follow_redirects=False), call_id)
 
     def result(self, call_id, slot=0):
+        return self.result_with_info(call_id, slot)[0]
+
+    def result_with_info(self, call_id, slot=0):
         if type(slot) is not int or slot < 0:
             raise ValueError("invalid_output_index")
         response = self.client.get("/v1/calls/" + self._id(call_id) + "/result",
@@ -130,4 +145,15 @@ class Orders:
                 or h.get("Content-Length") != str(len(data))
                 or h.get("X-Content-SHA256") != sha256(data).hexdigest()):
             raise ValueError("invalid_original")
-        return data
+        if self.media == "video":
+            from muse_video import inspect_video
+            info = inspect_video(data)
+        else:
+            from muse_image import inspect_image
+            info = inspect_image(data, h["Content-Type"])
+        if "X-Output-Count" in h:
+            total = h["X-Output-Count"]
+            if not re.fullmatch(r"[1-9][0-9]{0,18}", total) or not slot < int(total) < 2**63:
+                raise ValueError("invalid_output_count")
+            info["output_count"] = int(total)
+        return data, info

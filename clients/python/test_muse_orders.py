@@ -19,6 +19,20 @@ class OrdersTest(unittest.TestCase):
         self.addCleanup(client.close)
         return Orders(client, media)
 
+    def test_manifest_size(self):
+        from test_muse_image import sample
+        data = sample("PNG")
+        headers = {"Content-Type": "image/png", "X-Schema-Version": "1", "X-Call-ID": "call",
+                   "X-Output-Index": "1", "X-Content-SHA256": sha256(data).hexdigest()}
+        orders = self.client("image", lambda req: httpx.Response(200, headers=headers, content=data))
+        self.assertNotIn("output_count", orders.result_with_info("call", 1)[1])
+        for value in ("0", "1", "02", "2.0", "-2", "9223372036854775808"):
+            headers["X-Output-Count"] = value
+            with self.assertRaisesRegex(ValueError, "invalid_output_count"):
+                orders.result_with_info("call", 1)
+        headers["X-Output-Count"] = "2"
+        self.assertEqual(orders.result_with_info("call", 1)[1]["output_count"], 2)
+
     def test_states(self):
         for media in ("image", "video"):
             for state, accepted, reason in [
@@ -94,6 +108,40 @@ class OrdersTest(unittest.TestCase):
                                                           model="m", operation="generate", parameters={})
                     self.assertEqual(got, valid)
                     self.assertEqual([r.method for r in sent], ["POST", "GET"])
+
+    def test_gateway_errors_after_commit(self):
+        for media in ("image", "video"):
+            for fault in ("proxy", "gzip", "closed", "denied"):
+                with self.subTest(media=media, fault=fault):
+                    methods = []
+
+                    def reply(req):
+                        methods.append(req.method)
+                        if req.method == "GET":
+                            self.assertEqual(req.url.path, "/v1/calls/by-idempotency/k")
+                            intent = req.headers["X-Muse-Expected-Intent"]
+                            self.assertEqual(json.loads(intent)["domain_task_id"], "t")
+                            return httpx.Response(200, json=receipt(media), headers={
+                                "X-Muse-Verified-Intent-SHA256": sha256(intent.encode()).hexdigest()})
+                        if fault == "proxy":
+                            return httpx.Response(503, text="gateway temporarily unavailable")
+                        if fault == "gzip":
+                            return httpx.Response(200, content=b"damaged", headers={"Content-Encoding": "gzip"})
+                        if fault == "closed":
+                            return httpx.Response(503, json={"schema_version": 1,
+                                                            "error": {"code": "channel_unavailable"}})
+                        return httpx.Response(403)
+
+                    orders = self.client(media, reply)
+                    args = dict(task="t", key="k", account="a", model="m",
+                                operation="generate", parameters={})
+                    if fault in ("closed", "denied"):
+                        with self.assertRaises(httpx.HTTPStatusError):
+                            orders.submit(**args)
+                        self.assertEqual(methods, ["POST"])
+                    else:
+                        self.assertEqual(orders.submit(**args), receipt(media))
+                        self.assertEqual(methods, ["POST", "GET"])
 
     def test_recovery_requires_verified_query(self):
         for media in ("image", "video"):
