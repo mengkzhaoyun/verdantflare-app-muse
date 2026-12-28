@@ -51,15 +51,10 @@ func ManagedWithBudget(db *core.Store, sc core.Scope, c Credentials, imageBudget
 		}
 		seen[key] = true
 	}
-	identity := func(r *http.Request) bool {
-		return single(r, "X-Organization-Id") == sc.Org && single(r, "X-User-Id") == sc.User &&
-			(len(r.Header.Values("X-Station-Id")) == 0 || single(r, "X-Station-Id") == c.Station) &&
-			(len(r.Header.Values("X-Project-Id")) == 0 || single(r, "X-Project-Id") == sc.Project)
-	}
 	ui := studioRoutes(db, sc, views(db, sc))
 	management = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		if !bearer(r, c.Management) || !identity(r) || single(r, "X-Station-Id") != c.Station || strings.TrimSpace(single(r, "X-Request-Id")) == "" {
+		if !bearer(r, c.Management) || !c.matches(sc, r) || single(r, "X-Station-Id") != c.Station || strings.TrimSpace(single(r, "X-Request-Id")) == "" {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusForbidden)
 			w.Write([]byte(`{"code":"DASHBOARD_DENIED"}`))
@@ -67,8 +62,41 @@ func ManagedWithBudget(db *core.Store, sc core.Scope, c Credentials, imageBudget
 		}
 		ui.ServeHTTP(w, r)
 	})
+	handler := domainHandler(db, sc, c, imageBudget, videoBudget)
+	orders := handler.Routes()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"schema_version":1,"alive":true}`))
+	})
+	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, r *http.Request) {
+		if err := db.Ready(r.Context()); err != nil {
+			w.WriteHeader(503)
+			return
+		}
+		w.WriteHeader(200)
+	})
+	mux.HandleFunc("GET /v1/capabilities", func(w http.ResponseWriter, r *http.Request) {
+		if _, err := handler.Authenticate(r); err != nil {
+			http.Error(w, "forbidden", 403)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"schema_version":1,"channel_id":"muse","capabilities":[]}`))
+	})
+	mux.Handle("/", orders)
+	return management, mux, nil
+}
+
+func (c Credentials) matches(sc core.Scope, r *http.Request) bool {
+	return single(r, "X-Organization-Id") == sc.Org && single(r, "X-User-Id") == sc.User &&
+		(len(r.Header.Values("X-Station-Id")) == 0 || single(r, "X-Station-Id") == c.Station) &&
+		(len(r.Header.Values("X-Project-Id")) == 0 || single(r, "X-Project-Id") == sc.Project)
+}
+
+func domainHandler(db *core.Store, sc core.Scope, c Credentials, imageBudget, videoBudget string) channel.Handler {
 	auth := func(r *http.Request) (channel.Principal, error) {
-		if identity(r) && single(r, "X-Project-Id") == sc.Project {
+		if c.matches(sc, r) && single(r, "X-Project-Id") == sc.Project {
 			imageKey, videoKey := c.Image, c.Video
 			if r.URL.Path == "/v1/budget" {
 				imageKey, videoKey = imageBudget, videoBudget
@@ -86,27 +114,5 @@ func ManagedWithBudget(db *core.Store, sc core.Scope, c Credentials, imageBudget
 		}
 		return channel.Principal{}, core.ErrAccess
 	}
-	orders := channel.Handler{Store: db, Authenticate: auth, RequireCurrentGrant: true}.Routes()
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"schema_version":1,"alive":true}`))
-	})
-	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, r *http.Request) {
-		if err := db.Ready(r.Context()); err != nil {
-			w.WriteHeader(503)
-			return
-		}
-		w.WriteHeader(200)
-	})
-	mux.HandleFunc("GET /v1/capabilities", func(w http.ResponseWriter, r *http.Request) {
-		if _, err := auth(r); err != nil {
-			http.Error(w, "forbidden", 403)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"schema_version":1,"channel_id":"muse","capabilities":[]}`))
-	})
-	mux.Handle("/", orders)
-	return management, mux, nil
+	return channel.Handler{Store: db, Authenticate: auth, RequireCurrentGrant: true}
 }
