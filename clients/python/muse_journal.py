@@ -177,16 +177,24 @@ class ProjectJournal:
         if RegisteredFrame.from_result(fresh, scope, frame.image_task, frame.slot) != frame:
             raise ProjectMismatch("wrong_input_version")
         with closing(sqlite3.connect(self.path)) as db:
-            row = db.execute("""SELECT r.call_id, o.digest, u.version, u.ref
+            row = db.execute("""SELECT r.call_id, o.digest, u.version, u.ref, u.artifact
                 FROM muse_project_intents i JOIN muse_project_receipts r USING(org,media,task)
                 JOIN muse_project_results o ON o.call_id=r.call_id
                 JOIN muse_uploads u ON u.call_id=r.call_id AND u.slot=o.slot
                 WHERE i.org=? AND i.media='image' AND i.task=? AND i.binding=? AND r.account=?
                 AND r.state='succeeded' AND o.slot=?""",
                 (scope.organization_id, frame.image_task, self._encode(loaded), account, frame.slot)).fetchone()
-        if (not row or not row[3] or row[1] != frame.sha256 or "vfa1_" + row[2] != frame.artifact_id
-                or json.loads(row[3]).get("version_id") != row[2]):
+        if (not row or not row[3] or not row[4] or row[1] != frame.sha256
+                or row[2] != frame.artifact_id.removeprefix("vfa1_")):
             raise ProjectMismatch("wrong_input_version")
+        try:
+            ref = json.loads(row[3])
+        except (TypeError, ValueError):
+            raise ProjectMismatch("wrong_input_version") from None
+        if (not isinstance(ref, dict) or ref.get("version_id") != row[2]
+                or ref.get("artifact_id") != row[4]):
+            raise ProjectMismatch("wrong_input_version")
+        self._recheck(image_store, loaded)
         return dict(id=row[0], slot=frame.slot, sha256=row[1])
 
     def _registered(self, call, image):

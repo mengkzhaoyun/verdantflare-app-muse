@@ -89,6 +89,45 @@ class ProjectJournalTest(unittest.TestCase):
         with self.assertRaises(ProjectMismatch):
             RegisteredFrame.from_result(result, self.scope, task, True)
 
+    def test_first_frame_rechecks_owner_and_fixed_reference(self):
+        task = "imgtask-0123456789abcdef"
+        self.record.task_id = task
+        self.record.idempotency_key = "frame-key"
+        expected = dict(self.expected, domain_task_id=task, idempotency_key="frame-key")
+        self.host.prepare(self.store, media="image", expected=expected, **self.scope_args)
+        item = dict(index=1, artifact_id=self.pin.artifact_id, sha256=self.pin.sha256,
+                    validation="passed", delivery="validated")
+        result = dict(item, outputs=[item], task_id=task, project_id=self.scope.project_id, status="completed")
+        frame = RegisteredFrame.from_result(result, self.scope, task, 1)
+        version = self.pin.artifact_id.removeprefix("vfa1_")
+        ref = dict(version_id=version, artifact_id="artifact", store_id="store")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("INSERT INTO muse_project_receipts VALUES(?,?,?,?,?,?,?,?)",
+                       (self.scope.organization_id, "image", task, "call", "account", "job", "succeeded", ""))
+            db.execute("INSERT INTO muse_project_results VALUES(?,?,?)", ("call", 1, self.pin.sha256))
+            db.execute("""INSERT INTO muse_uploads(call_id,slot,write_id,upload,artifact,version,ref)
+                          VALUES(?,?,?,?,?,?,?)""", ("call", 1, "write", "upload", "artifact", version, json.dumps(ref)))
+
+        def resolve(read):
+            return ProjectJournal(self.path).resolve_frame(self.store, frame=frame, read_result=read,
+                                                          **self.scope_args)
+
+        def changed_owner(*_):
+            self.record.request_params["channel_authority"] = dict(self.owner, user_id="other")
+            return result
+
+        self.assertEqual(resolve(lambda *_: result), dict(id="call", slot=1, sha256=self.pin.sha256))
+        with self.subTest("owner"), self.assertRaisesRegex(ProjectMismatch, "wrong_task_owner"):
+            resolve(changed_owner)
+        self.record.request_params["channel_authority"] = self.owner
+        for field in ("artifact_id", "version_id"):
+            with self.subTest(field=field):
+                with closing(sqlite3.connect(self.path)) as db, db:
+                    db.execute("UPDATE muse_uploads SET ref=? WHERE call_id='call'",
+                               (json.dumps(dict(ref, **{field: "other"})),))
+                with self.assertRaisesRegex(ProjectMismatch, "wrong_input_version"):
+                    resolve(lambda *_: result)
+
     def test_project_preflight_does_not_consume_attempt(self):
         params = dict(self.params, budget_limit=10)
         self.record.request_params = dict(params, channel_authority=self.owner)
