@@ -166,14 +166,14 @@ class Viewer:
 class Controller:
     def __init__(self, root, viewer, probe=reachable):
         self.root, self.viewer, self.probe = root, viewer, probe
-        self.session = self.mask = self.candidate = ""
+        self.session = self.mask = self.candidate = self.proof = ""
         self.revision = str(uuid4())
         self.state, self.checked, self.last, self.online = "idle", 0, 0, False
         self.scope = None
 
     def close(self, state="idle"):
         self.viewer.stop()
-        self.session = self.candidate = ""
+        self.session = self.candidate = self.proof = ""
         self.state = state
         self.revision = str(uuid4())
 
@@ -187,8 +187,13 @@ class Controller:
             self.state, self.mask, self.candidate = "verify", "", ""
             return
         binding = folder / "binding.json"
+        if binding.is_symlink():
+            raise ValueError("invalid binding")
         if binding.exists():
             saved = json.loads(binding.read_text())
+            if (not isinstance(saved, dict) or set(saved) != {"salt", "fingerprint"}
+                    or not all(isinstance(v, str) and SCOPE.fullmatch(v) for v in saved.values())):
+                raise ValueError("invalid binding")
             salt = saved["salt"]
         else:
             saved = None
@@ -208,6 +213,9 @@ class Controller:
             self.candidate, self.state = fp, "confirm"
             return
         self.state, self.checked, self.candidate = "verified", int(time.time()), ""
+        # Only the private controller returns this session proof. Do not use
+        # the email, the salt, or the binding fingerprint as an order key.
+        return hmac.new(bytes.fromhex(salt), b"muse-orders-v1:" + fp.encode(), hashlib.sha256).hexdigest()
 
     def handle(self, action, data):
         scope = data.get("scope")
@@ -243,12 +251,15 @@ class Controller:
                 if not self.online:
                     self.close("offline")
                 else:
-                    self.observe(action, folder)
+                    self.proof = self.observe(action, folder)
                     self.revision = str(uuid4())
             else:
                 return 400, {}
-        return 200, dict(open=bool(self.session), session_id=self.session, state=self.state,
-                         revision=self.revision, proxy=self.online, mask=self.mask, checked_at=self.checked)
+        reply = dict(open=bool(self.session), session_id=self.session, state=self.state,
+                     revision=self.revision, proxy=self.online, mask=self.mask, checked_at=self.checked)
+        if self.state == "verified" and self.proof:
+            reply["account_proof"] = self.proof
+        return 200, reply
 
 
 class Request(BaseHTTPRequestHandler):

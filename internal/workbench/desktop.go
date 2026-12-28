@@ -37,7 +37,7 @@ type desktopState struct {
 
 // Only the already authenticated Studio management mux can reach the local
 // browser controller. Never forward request headers, URLs or arbitrary bodies.
-func desktopRoutes(mux *http.ServeMux, sc core.Scope, socket string) {
+func desktopRoutes(mux *http.ServeMux, sc core.Scope, socket string, db *core.Store) {
 	if socket == "" {
 		return
 	}
@@ -91,9 +91,13 @@ func desktopRoutes(mux *http.ServeMux, sc core.Scope, socket string) {
 				fail(403, "DASHBOARD_DENIED")
 				return
 			}
-			var st desktopState
+			var reply struct {
+				desktopState
+				Proof string `json:"account_proof"`
+			}
+			st := &reply.desktopState
 			dec := json.NewDecoder(io.LimitReader(res.Body, 2048))
-			if res.StatusCode != 200 || dec.Decode(&st) != nil || dec.Decode(new(any)) != io.EOF || !sessionID.MatchString(st.Revision) ||
+			if res.StatusCode != 200 || dec.Decode(&reply) != nil || dec.Decode(new(any)) != io.EOF || !sessionID.MatchString(st.Revision) ||
 				(st.Open && !sessionID.MatchString(st.Session)) || (!st.Open && st.Session != "") {
 				fail(503, "DESKTOP_UNAVAILABLE")
 				return
@@ -103,6 +107,29 @@ func desktopRoutes(mux *http.ServeMux, sc core.Scope, socket string) {
 			default:
 				fail(503, "DESKTOP_UNAVAILABLE")
 				return
+			}
+			if st.State == "verified" {
+				if !st.Open || !st.Proxy || st.Checked <= 0 || db == nil {
+					fail(503, "DESKTOP_UNAVAILABLE")
+					return
+				}
+				var bindErr error
+				switch {
+				case act == "status":
+					bindErr = db.CheckDesktopAccount(r.Context(), sc, reply.Proof)
+				case (act == "check" || act == "confirm") && st.Session == q.Session && st.Revision != q.Revision:
+					bindErr = db.BindDesktopAccount(r.Context(), sc, reply.Proof)
+				default:
+					fail(409, "DESKTOP_CHANGED")
+					return
+				}
+				if bindErr == core.ErrAccess {
+					st.State = "mismatch"
+					st.Checked = 0
+				} else if bindErr != nil {
+					fail(503, "DESKTOP_UNAVAILABLE")
+					return
+				}
 			}
 			json.NewEncoder(w).Encode(st)
 		})

@@ -38,7 +38,7 @@ func TestDesktopControl(t *testing.T) {
 	go controller.Serve(listener)
 	defer controller.Close()
 	mux := http.NewServeMux()
-	desktopRoutes(mux, core.Scope{Org: "org", Project: "project", User: "owner"}, socket)
+	desktopRoutes(mux, core.Scope{Org: "org", Project: "project", User: "owner"}, socket, nil)
 	for _, tc := range []struct {
 		method, path, body string
 		status             int
@@ -57,5 +57,49 @@ func TestDesktopControl(t *testing.T) {
 		if rr.Code != tc.status || strings.Contains(rr.Body.String(), "secret") {
 			t.Fatalf("%s %d", tc.path, rr.Code)
 		}
+	}
+}
+
+func TestDesktopVerifiedAccount(t *testing.T) {
+	ctx := t.Context()
+	db, err := core.Open(ctx, filepath.Join(t.TempDir(), "ledger.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	socket := filepath.Join(t.TempDir(), "control.sock")
+	l, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sid = "abcdefff-0000-4000-8000-000000000002"
+	const rev = "abcdefff-0000-4000-8000-000000000001"
+	proof := strings.Repeat("b", 64)
+	controller := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"open": true, "proxy": true, "state": "verified", "session_id": sid, "revision": rev, "account_proof": proof, "checked_at": 1})
+	})}
+	go controller.Serve(l)
+	defer controller.Close()
+	sc := core.Scope{Org: "org", Project: "project", User: "user"}
+	mux := http.NewServeMux()
+	desktopRoutes(mux, sc, socket, db)
+	call := func(method, path, body string, status int, state string) {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, httptest.NewRequest(method, "/v1/desktop"+path, strings.NewReader(body)))
+		if rr.Code != status || strings.Contains(rr.Body.String(), "account_proof") || strings.Contains(rr.Body.String(), proof) || !strings.Contains(rr.Body.String(), state) {
+			t.Fatal("unexpected desktop response", rr.Code)
+		}
+	}
+	call("GET", "", "", 200, "mismatch")
+	call("POST", "/check", `{"revision":"`+rev+`","session_id":"`+sid+`"}`, 409, "DESKTOP_CHANGED")
+	call("POST", "/confirm", `{"revision":"`+sid+`","session_id":"`+rev+`"}`, 409, "DESKTOP_CHANGED")
+	if db.CheckDesktopAccount(ctx, sc, proof) != core.ErrAccess {
+		t.Fatal("invalid request registered")
+	}
+	call("POST", "/confirm", `{"revision":"`+sid+`","session_id":"`+sid+`"}`, 200, "verified")
+	call("GET", "", "", 200, "verified")
+	if err := db.CheckDesktopAccount(ctx, sc, proof); err != nil {
+		t.Fatal(err)
 	}
 }

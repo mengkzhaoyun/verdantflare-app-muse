@@ -15,7 +15,7 @@ const partSize = 2 << 20
 
 func studioRoutes(db *core.Store, sc core.Scope, local http.Handler) http.Handler {
 	mux := http.NewServeMux()
-	desktopRoutes(mux, sc, desktopSocket())
+	desktopRoutes(mux, sc, desktopSocket(), db)
 	files := map[string]string{}
 	for name, mime := range map[string]string{"index.html": "text/html", "app.js": "text/javascript", "app.css": "text/css"} {
 		data, err := assets.ReadFile(name)

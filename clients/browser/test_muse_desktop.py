@@ -50,6 +50,29 @@ class DesktopTests(unittest.TestCase):
         self.call("confirm", 409)
         self.assertEqual(binding.read_bytes(), original)
 
+    def test_only_current_verified_actions_supply_stable_private_proof(self):
+        self.call("open")
+        self.assertNotIn("account_proof", self.call("check"))
+        proof = self.call("confirm")["account_proof"]
+        self.assertRegex(proof, "^[0-9a-f]{64}$")
+        self.assertNotIn(proof, next(self.root.rglob("binding.json")).read_text())
+        self.assertEqual(proof, self.call("status")["account_proof"])
+        self.assertNotIn("account_proof", self.call("close"))
+        self.restart()
+        self.call("open")
+        self.assertEqual(proof, self.call("check")["account_proof"])
+        self.viewer.address.return_value = "changed@example.invalid"
+        self.assertNotIn("account_proof", self.call("check"))
+
+    def test_invalid_binding_cannot_supply_account_proof(self):
+        self.call("open")
+        self.call("check")
+        self.call("confirm")
+        binding = next(self.root.rglob("binding.json"))
+        binding.write_text('{"salt":"","fingerprint":""}')
+        with self.assertRaises(ValueError):
+            self.call("check")
+
     def test_changed_during_confirmation(self):
         self.call("open")
         self.assertEqual(self.call("check")["state"], "confirm")
