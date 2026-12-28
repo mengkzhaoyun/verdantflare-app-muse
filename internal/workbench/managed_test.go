@@ -2,8 +2,10 @@ package workbench
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -52,6 +54,16 @@ func TestManagedRestart(t *testing.T) {
 	defer db.Close()
 	photo := seed(t, db, sc, core.Image, "photo", []byte("image original"))
 	clip := seed(t, db, sc, core.Video, "film", []byte("clip original"))
+	var imageID, videoID string
+	fixtures := os.Getenv("MUSE_LOCAL_FIXTURES")
+	if os.Getenv("MUSE_TEST_ICELAND") == "1" && fixtures != "" {
+		data, err := os.ReadFile(filepath.Join(fixtures, "I5-iceland.webp"))
+		check(t, err)
+		imageID = seedWithInput(t, db, sc, core.Image, "image", []byte(`{"fixture":"image"}`), data)
+		data, err = os.ReadFile(filepath.Join(fixtures, "V4-iceland-original.mp4"))
+		check(t, err)
+		videoID = seedWithInput(t, db, sc, core.Video, "video", []byte(`{"fixture":"video"}`), data)
+	}
 	check(t, db.Close())
 	run := func(revoked bool) {
 		ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
@@ -76,6 +88,17 @@ func TestManagedRestart(t *testing.T) {
 			t.Fatal("missing managed listeners")
 		}
 		api, ui := "http://"+ports[1], "http://"+ports[2]
+		if imageID != "" {
+			payload, err := json.Marshal(map[string]any{"origin": api, "fixtures": fixtures, "image": img, "video": vid,
+				"image_id": imageID, "video_id": videoID, "revoked": revoked})
+			check(t, err)
+			reader := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "testdata/managed_reader.py")
+			reader.Stdin = bytes.NewReader(payload)
+			if err := reader.Run(); err != nil {
+				t.Fatalf("managed client: %v", err)
+			}
+			t.Logf("managed client verified both domains, previous image grant revoked=%t", revoked)
+		}
 		client := http.Client{Transport: &http.Transport{}, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 		defer client.CloseIdleConnections()
 		probe := func(base, path, token, caller string, status int, overrides ...string) string {

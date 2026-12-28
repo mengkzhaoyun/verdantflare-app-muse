@@ -19,10 +19,15 @@ func check(t *testing.T, err error) {
 }
 func seed(t *testing.T, s *core.Store, sc core.Scope, m core.Media, key string, data []byte, source ...core.ImageSource) string {
 	t.Helper()
+	return seedWithInput(t, s, sc, m, key, data, data, source...)
+}
+
+func seedWithInput(t *testing.T, s *core.Store, sc core.Scope, m core.Media, key string, input, data []byte, source ...core.ImageSource) string {
+	t.Helper()
 	ctx := t.Context()
 	check(t, s.SetGrant(ctx, sc.Org, "local", m, true))
 	hash := fmt.Sprintf("%x", sha256.Sum256(data))
-	req := core.Request{Scope: sc, Key: key, DomainTask: key, Account: "local", Model: "fixture", Operation: "generate", Media: m, InputHash: hash}
+	req := core.Request{Scope: sc, Key: key, DomainTask: key, Account: "local", Model: "fixture", Operation: "generate", Media: m, InputHash: fmt.Sprintf("%x", sha256.Sum256(input))}
 	if len(source) > 0 {
 		req.Source = &source[0]
 		if m == core.Image {
