@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -34,8 +36,12 @@ viewer.address.return_value = "Owner+Test@example.invalid"
 def start():
     return Controller(Path(sys.argv[1]), viewer, lambda: True)
 controller = start()
+expire_once = sys.argv[2] == "expire"
 for line in sys.stdin:
     action, data = json.loads(line)
+    if expire_once and action == "confirm":
+        controller.last -= 901
+        expire_once = False
     if action == "restart":
         controller = start()
         action = "status"
@@ -43,11 +49,11 @@ for line in sys.stdin:
     print(code, json.dumps(result), flush=True)
 `
 
-func TestDesktopConfirmationAcrossServices(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	root := t.TempDir()
-	cmd := exec.CommandContext(ctx, "python", "-B", "-c", controllerFixture, root)
+func desktopFixture(t *testing.T, root, scenario string) (string, func()) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, "python", "-B", "-c", controllerFixture, root, scenario)
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -59,12 +65,12 @@ func TestDesktopConfirmationAcrossServices(t *testing.T) {
 	if err = cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		in.Close()
 		if err := cmd.Wait(); err != nil {
 			t.Error(err)
 		}
-	}()
+	})
 	reader := bufio.NewReader(out)
 	socket := filepath.Join(root, "d.sock")
 	l, err := net.Listen("unix", socket)
@@ -104,7 +110,18 @@ func TestDesktopConfirmationAcrossServices(t *testing.T) {
 		w.Write(reply)
 	})}
 	go srv.Serve(l)
-	defer srv.Close()
+	t.Cleanup(func() { srv.Close() })
+	return socket, func() {
+		mu.Lock()
+		restart = true
+		mu.Unlock()
+	}
+}
+
+func TestDesktopConfirmationAcrossServices(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	socket, restart := desktopFixture(t, root, "normal")
 	sc := core.Scope{Org: "org", User: "owner", Project: "project"}
 	ledger := filepath.Join(root, "orders.db")
 	db, err := core.Open(ctx, ledger)
@@ -116,9 +133,10 @@ func TestDesktopConfirmationAcrossServices(t *testing.T) {
 			db.Close()
 		}
 	}()
+	var events bytes.Buffer
 	routes := func() *http.ServeMux {
 		mux := http.NewServeMux()
-		desktopRoutes(mux, sc, socket, db)
+		desktopRoutesWithLog(mux, sc, socket, db, log.New(&events, "", 0))
 		return mux
 	}
 	mux := routes()
@@ -149,6 +167,9 @@ func TestDesktopConfirmationAcrossServices(t *testing.T) {
 		t.Fatal(err)
 	}
 	call("confirm", "unavailable")
+	if events.String() != "desktop check confirm\ndesktop confirm ledger_failed\n" {
+		t.Fatal("failed registration must be distinguishable from controller failure")
+	}
 	db, err = core.Open(ctx, ledger)
 	if err != nil {
 		t.Fatal(err)
@@ -177,9 +198,7 @@ func TestDesktopConfirmationAcrossServices(t *testing.T) {
 	if state.Checked != 0 {
 		t.Fatal("gateway restart reused stale verification")
 	}
-	mu.Lock()
-	restart = true
-	mu.Unlock()
+	restart()
 	call("", "idle")
 	call("open", "login")
 	call("check", "verified")
@@ -187,6 +206,46 @@ func TestDesktopConfirmationAcrossServices(t *testing.T) {
 	call("close", "idle")
 	if state.Checked == 0 {
 		t.Fatal("confirmed registration did not recover")
+	}
+	for _, m := range []core.Media{core.Image, core.Video} {
+		if ok, err := db.HasMediaGrant(ctx, sc, m); ok || err != nil {
+			t.Fatal("unexpected media grant", err)
+		}
+	}
+}
+
+func TestDesktopBrowserConfirmation(t *testing.T) {
+	if os.Getenv("MUSE_BROWSER_TEST") != "1" {
+		t.Skip("requires Playwright")
+	}
+	root := t.TempDir()
+	socket, _ := desktopFixture(t, root, "expire")
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	sc := core.Scope{Org: "org", User: "owner", Project: "project"}
+	db, err := core.Open(ctx, filepath.Join(root, "browser.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mux := http.NewServeMux()
+	var events bytes.Buffer
+	desktopRoutesWithLog(mux, sc, socket, db, log.New(&events, "", 0))
+	mux.Handle("/", studioRoutes(db, sc, views(db, sc)))
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	cmd := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "testdata/desktop_browser.py", srv.URL, filepath.Join(root, "browser.db"))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("desktop browser: %v %s", err, out)
+	}
+	srv.Close()
+	const want = "desktop check confirm\ndesktop confirm DESKTOP_CHANGED\ndesktop check confirm\ndesktop confirm verified\ndesktop confirm DESKTOP_CHANGED\ndesktop check verified\n"
+	if events.String() != want {
+		t.Fatal("unexpected or missing desktop diagnostic fields")
+	}
+	entries, err := filepath.Glob(filepath.Join(root, "*", "binding.json"))
+	if err != nil || len(entries) != 1 {
+		t.Fatal("expected one persisted binding", err)
 	}
 	for _, m := range []core.Media{core.Image, core.Video} {
 		if ok, err := db.HasMediaGrant(ctx, sc, m); ok || err != nil {

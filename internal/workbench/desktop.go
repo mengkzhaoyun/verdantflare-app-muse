@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -40,6 +41,10 @@ type desktopState struct {
 // Only the already authenticated Studio management mux can reach the local
 // browser controller. Never forward request headers, URLs or arbitrary bodies.
 func desktopRoutes(mux *http.ServeMux, sc core.Scope, socket string, db *core.Store) {
+	desktopRoutesWithLog(mux, sc, socket, db, log.Default())
+}
+
+func desktopRoutesWithLog(mux *http.ServeMux, sc core.Scope, socket string, db *core.Store, logger *log.Logger) {
 	if socket == "" {
 		return
 	}
@@ -56,7 +61,14 @@ func desktopRoutes(mux *http.ServeMux, sc core.Scope, socket string, db *core.St
 		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Cache-Control", "private, no-store")
+			// Only fixed route names and allowlisted outcomes. Never log the
+			// request, controller payload, account identity or underlying error.
+			outcome := "interrupted"
+			if act == "check" || act == "confirm" {
+				defer func() { logger.Printf("desktop %s %s", act, outcome) }()
+			}
 			fail := func(status int, code string) {
+				outcome = code
 				w.WriteHeader(status)
 				json.NewEncoder(w).Encode(map[string]string{"code": code})
 			}
@@ -140,6 +152,7 @@ func desktopRoutes(mux *http.ServeMux, sc core.Scope, socket string, db *core.St
 					st.Checked = 0
 				} else if bindErr != nil {
 					fail(503, "DESKTOP_UNAVAILABLE")
+					outcome = "ledger_failed"
 					return
 				} else if sessionID.MatchString(reply.VerificationID) {
 					id := reply.VerificationID
@@ -154,6 +167,7 @@ func desktopRoutes(mux *http.ServeMux, sc core.Scope, socket string, db *core.St
 			if st.State != "confirm" && st.State != "verified" && st.State != "idle" {
 				st.Email = ""
 			}
+			outcome = st.State
 			json.NewEncoder(w).Encode(st)
 		})
 	}
