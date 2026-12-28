@@ -155,6 +155,9 @@ CREATE TABLE IF NOT EXISTS calls(
 CREATE UNIQUE INDEX IF NOT EXISTS active ON calls(account) WHERE state IN ('acceptance_unknown','running','collecting');
 CREATE UNIQUE INDEX IF NOT EXISTS job_identity ON calls(account,media,job) WHERE job<>'';
 CREATE INDEX IF NOT EXISTS queue ON calls(account,state,seq);
+CREATE TABLE IF NOT EXISTS website_receipts(
+ call_id TEXT PRIMARY KEY REFERENCES calls(id),thread_hash TEXT NOT NULL,
+ job_hash TEXT NOT NULL,receipt_hash TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS outputs(
  call_id TEXT NOT NULL REFERENCES calls(id),slot INTEGER NOT NULL,mime TEXT NOT NULL,size INTEGER NOT NULL,sha TEXT NOT NULL,
  content BLOB,PRIMARY KEY(call_id,slot));

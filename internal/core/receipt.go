@@ -36,6 +36,19 @@ func (s *Store) change(ctx context.Context, b Binding, fn func(*sql.Tx, Call) er
 // RecordReceipt records local evidence even when revocation raced the reply.
 // No receipt means Unknown; callers must never interpret a timeout as rejection.
 func (s *Store) RecordReceipt(ctx context.Context, b Binding, job, rejection string) error {
+	return s.recordReceipt(ctx, b, job, rejection, nil)
+}
+
+// ReconcileReceipt handles delayed read-only recovery, not an in-flight reply.
+// Check the original grant in the same transaction as the receipt update.
+func (s *Store) ReconcileReceipt(ctx context.Context, b Binding, w WebsiteTrace) error {
+	if !w.valid(b.Media) {
+		return ErrConflict
+	}
+	return s.recordReceipt(ctx, b, w.Job, "", &w)
+}
+
+func (s *Store) recordReceipt(ctx context.Context, b Binding, job, rejection string, recovery *WebsiteTrace) error {
 	if (job == "") == (rejection == "") {
 		return ErrInvalid
 	}
@@ -48,6 +61,14 @@ func (s *Store) RecordReceipt(ctx context.Context, b Binding, job, rejection str
 		return ErrInvalid
 	}
 	return s.change(ctx, b, func(tx *sql.Tx, c Call) error {
+		if recovery != nil {
+			if err := checkAccess(ctx, tx, b, c); err != nil {
+				return err
+			}
+		}
+		if err := matchReceipt(ctx, tx, c, job, recovery); err != nil {
+			return err
+		}
 		if c.State != Unknown {
 			if job != "" && job == c.Job {
 				return nil
@@ -57,23 +78,27 @@ func (s *Store) RecordReceipt(ctx context.Context, b Binding, job, rejection str
 			}
 			return ErrConflict
 		}
-		state := Failed
-		if job != "" {
-			state = Running
-		}
-		res, err := tx.Exec("UPDATE OR IGNORE calls SET state=?,job=?,accepted=?,reason=? WHERE id=?", state, job, job != "", rejection, c.ID)
-		if err != nil {
-			return err
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n != 1 {
-			return ErrConflict
-		}
-		return nil
+		return commitReceipt(ctx, tx, c, job, rejection)
 	})
+}
+
+func commitReceipt(ctx context.Context, tx *sql.Tx, c Call, job, rejection string) error {
+	state := Failed
+	if job != "" {
+		state = Running
+	}
+	res, err := tx.ExecContext(ctx, "UPDATE OR IGNORE calls SET state=?,job=?,accepted=?,reason=?,epoch=? WHERE id=?", state, job, job != "", rejection, c.epoch, c.ID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrConflict
+	}
+	return nil
 }
 
 // ResumeBinding requires the host to reverify the original principal and job

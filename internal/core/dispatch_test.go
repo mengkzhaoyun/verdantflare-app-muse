@@ -94,3 +94,68 @@ func TestDispatchUnknownAfterSend(t *testing.T) {
 	_, err = worker.Claim(ctx, next)
 	must(t, err)
 }
+
+func TestWorkerStopsBeforeSend(t *testing.T) {
+	for _, media := range []Media{Image, Video} {
+		for _, scenario := range []string{"cancel", "revoked", "receipt"} {
+			t.Run(string(media)+"/"+scenario, func(t *testing.T) {
+				ctx := t.Context()
+				s, path := setup(t)
+				r := request(media, "first")
+				first, err := s.Enqueue(ctx, r)
+				must(t, err)
+				next := request(Video, "next")
+				_, err = s.Enqueue(ctx, next)
+				must(t, err)
+				c, _, err := s.claim(ctx, r, nil, nil)
+				must(t, err)
+				b := c.Binding(r.Scope)
+				switch scenario {
+				case "revoked":
+					must(t, s.SetGrant(ctx, r.Org, r.Account, media, false))
+				case "receipt":
+					must(t, s.RecordReceipt(ctx, b, "existing-job", ""))
+				}
+				stopped, cancel := context.WithCancel(ctx)
+				cancel()
+				never := func(context.Context, Binding, []byte, []ReferenceData) error { t.Fatal("unexpected send"); return nil }
+				err = s.dispatchClaimed(stopped, b, nil, nil, never)
+				if err == nil {
+					t.Fatal("interrupted worker returned success")
+				}
+				must(t, s.Close())
+				worker := database(t, path)
+				current, err := worker.ByKey(ctx, r.Scope, r.Key)
+				must(t, err)
+				if current.ID != first.ID {
+					t.Fatal("order replaced")
+				}
+				switch scenario {
+				case "receipt":
+					if current.State != Running || current.Job != "existing-job" {
+						t.Fatal("receipt overwritten")
+					}
+				case "revoked":
+					if current.State != Cancelled || current.Reason != "revoked" {
+						t.Fatal("revocation lost", current.State)
+					}
+				case "cancel":
+					if current.State != Queued || current.Accepted != nil || current.Reason != "" || current.Job != "" {
+						t.Fatal("unsent order stranded", current.State)
+					}
+					expect(t, worker.Dispatch(ctx, next, nil, nil, never), ErrBusy)
+					sends := 0
+					send := func(ctx context.Context, b Binding, _ []byte, _ []ReferenceData) error {
+						sends++
+						return worker.RecordReceipt(ctx, b, "first-job", "")
+					}
+					must(t, worker.Dispatch(ctx, r, nil, nil, send))
+					expect(t, worker.Dispatch(ctx, r, nil, nil, send), ErrState)
+					if sends != 1 {
+						t.Fatal("unexpected send count")
+					}
+				}
+			})
+		}
+	}
+}
