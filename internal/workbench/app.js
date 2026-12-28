@@ -803,8 +803,8 @@ function desktopPanel(panel) {
     actions.replaceChildren();
     const messages = {
       idle: data.checked_at ? "已保留登录资料，打开桌面后重新核验" : "首次登录请在远程桌面完成验证",
-      login: "登录后打开官网账号设置，保持邮箱可见，再检查登录",
-      verify: "未识别唯一账号，请打开官网账号设置并保持邮箱可见",
+      login: "登录后点左下角菜单 → 设置 → 通用 → Meta 账户，保持账户中心打开，再检查登录",
+      verify: "未识别唯一账号，请从 Muse 设置打开「Meta 账户」，保留一个账户中心页面并等邮箱显示",
       confirm: "请核对脱敏邮箱，确认后绑定当前账号",
       verified: "登录已核验，图片和视频执行资格待验证",
       mismatch: "账号与原绑定不符，请切回原账号",

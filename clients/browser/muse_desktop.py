@@ -21,6 +21,7 @@ from uuid import uuid4
 PROXY = "http://openclash.openclash.svc.cluster.local:1082"
 HOME = "https://muse.ai/"
 CONTROL = Path("/run/muse/control.sock")
+EMAIL = re.compile(r"[a-zA-Z0-9_.+%-]+@[a-zA-Z0-9.-]+[.][a-zA-Z]{2,}")
 SCOPE = re.compile("[0-9a-f]{64}")
 
 
@@ -123,17 +124,57 @@ class Viewer:
                   "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"])
         self.fit = WindowFit()
         page = self.browser.pages[0]
+        self.track_account_link(page)
         response = page.goto(HOME, wait_until="commit", timeout=7000)
         if response is None or response.status >= 500:
             raise RuntimeError("navigation")
+
+    def track_account_link(self, page):
+        # Meta opens a separate tab with no opener or referrer. Record only the
+        # trusted click time, in this Muse document, never the account label.
+        self.home = page
+        page.add_init_script(r"""
+          if (window === top && location.origin === 'https://muse.ai') {
+            let clicked = 0;
+            Object.defineProperty(window, '__museAccountClick', {get: () => clicked});
+            addEventListener('click', event => {
+              if (!event.isTrusted) return;
+              const button = event.target.closest?.('[role=dialog] [role=button], [role=dialog] button');
+              clicked = button && /^Meta\s*(账户|帳戶|账号|account)$/i.test(
+                button.innerText.split('\n')[0].trim()) ? Date.now() : 0;
+            }, true);
+          }
+        """)
+
+    def center_address(self, page, center):
+        if not center.url.startswith("https://accountscenter.meta.com/"):
+            return None
+        click = page.evaluate("window.__museAccountClick || 0")
+        if not click:
+            return None
+        lines = center.evaluate(r"""click => {
+          if (location.origin !== 'https://accountscenter.meta.com' || location.pathname !== '/' ||
+              performance.timeOrigin < click - 100 || performance.timeOrigin > click + 15000) return [];
+          const links = [...document.querySelectorAll('[role=list] [role=listitem] a[role=link]')]
+            .filter(a => a.origin === location.origin && a.pathname === '/account_overview/' &&
+              a.checkVisibility({opacityProperty:true, visibilityProperty:true}) && a.getClientRects().length);
+          return links.length === 1 ? links[0].innerText.split('\n') : [];
+        }""", click)
+        addresses = [line.strip().lower() for line in lines if EMAIL.fullmatch(line.strip())]
+        if (len(addresses) == 1 and self.browser.pages == [page, center]
+                and page.evaluate("window.__museAccountClick || 0") == click):
+            return addresses[0]
+        return None
 
     def address(self):
         # Read only an email exposed by the visible account/settings UI.
         # Never inspect login inputs, cookies, local storage or private app state.
         pages = self.browser.pages
-        if len(pages) != 1 or urlsplit(pages[0].url).netloc != "muse.ai" or not pages[0].url.startswith(HOME):
+        if len(pages) not in (1, 2) or pages[0] != self.home or not pages[0].url.startswith(HOME):
             return None
         page = pages[0]
+        if len(pages) == 2:
+            return self.center_address(page, pages[1])
         addresses = set()
         panels = page.locator('[role=dialog]:visible, [role=menu]:visible, [aria-label="Account"]:visible, [aria-label="账号"]:visible')
         for panel in panels.all()[:6]:
@@ -141,7 +182,7 @@ class Viewer:
             if not re.search(r"账号|帐户|账户|设置|退出登录|Account|Settings|Log out|Sign out", text, re.I):
                 continue
             for line in text.splitlines():
-                if re.fullmatch(r"[a-zA-Z0-9_.+%-]+@[a-zA-Z0-9.-]+[.][a-zA-Z]{2,}", line.strip()):
+                if EMAIL.fullmatch(line.strip()):
                     addresses.add(line.strip().lower())
         return addresses.pop() if len(addresses) == 1 and page.url.startswith(HOME) else None
 

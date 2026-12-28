@@ -10,7 +10,7 @@ import (
 	"github.com/verdantflarehub/verdantflare-app-muse/internal/core"
 )
 
-const studioVersion = "0.1.9"
+const studioVersion = "0.1.10"
 const partSize = 2 << 20
 
 func studioRoutes(db *core.Store, sc core.Scope, local http.Handler) http.Handler {

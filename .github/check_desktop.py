@@ -51,6 +51,30 @@ try:
         assert page.locator("input").input_value() == "preserved"
     finally:
         client.close()
+    center_url = "https://accountscenter.meta.com/"
+    account = '<li role="listitem"><a role="link" href="/account_overview/?source=settings">Sample@example.invalid<br>Other</a></li>'
+    def fixture(route):
+        route.fulfill(content_type="text/html", body='<ul role="list">' + account + '</ul>')
+    viewer.browser.route("**/*", fixture)
+    page.route("**/settings", lambda route: route.fulfill(content_type="text/html", body='<meta charset="utf-8"><dialog open role="dialog"><button role="button" onclick="window.open(\'https://accountscenter.meta.com/\', \'_blank\', \'noopener\')">Meta 账户<br>Nickname</button></dialog>') )
+    page.goto("https://muse.ai/settings")
+    unrelated = viewer.browser.new_page()
+    unrelated.goto(center_url)
+    assert viewer.address() is None
+    unrelated.close()
+    with viewer.browser.expect_page(timeout=5000) as opened:
+        page.locator("button").click()
+    center = opened.value
+    center.wait_for_selector("a", timeout=5000)
+    assert viewer.address() == "sample@example.invalid"
+    extra = viewer.browser.new_page()
+    assert viewer.address() is None
+    extra.close()
+    center.set_content('<ul role="list">' + account * 2 + '</ul>')
+    assert viewer.address() is None
+    center.goto("https://accountscenter.meta.com.example.invalid/")
+    assert viewer.address() is None
+    center.close()
 finally:
     viewer.stop()
 assert not viewer.running()
