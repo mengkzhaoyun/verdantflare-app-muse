@@ -66,7 +66,7 @@ try:
         page.locator("button").click()
     center = opened.value
     center.wait_for_selector("a", timeout=5000)
-    assert viewer.address() == "sample@example.invalid"
+    assert viewer.address() == "Sample@example.invalid"
     extra = viewer.browser.new_page()
     assert viewer.address() is None
     extra.close()
@@ -83,8 +83,8 @@ try:
             '<div role="menu" hidden><div role="menuitem" onclick="document.body.firstElementChild.show()">设置<br>Ctrl+,</div></div>');
     }""")
     assert viewer.address() is None
-    assert viewer.address(navigate=True) == "sample@example.invalid", viewer.reason
-    assert viewer.address() == "sample@example.invalid"
+    assert viewer.address(navigate=True) == "Sample@example.invalid", viewer.reason
+    assert viewer.address() == "Sample@example.invalid"
     viewer.browser.pages[1].close()
 finally:
     viewer.stop()

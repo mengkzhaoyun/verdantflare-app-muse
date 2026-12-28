@@ -1285,5 +1285,6 @@ body {
   padding: 16px;
 }
 .desktop-summary { flex: 1 1 280px; min-width: 0; overflow-wrap: anywhere; }
+.desktop-summary b { font-size: 16px; line-height: 1.5; white-space: normal; user-select: text; }
 .desktop-summary .info { display: block; margin-top: 6px; line-height: 1.6; }
 .desktop-actions { gap: 8px; }

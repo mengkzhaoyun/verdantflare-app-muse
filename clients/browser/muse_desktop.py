@@ -204,7 +204,7 @@ class Viewer:
           return links.length === 1 ? links[0].innerText.split('\n') : [];
         }""", click)
         self.reason = "email"
-        addresses = [line.strip().lower() for line in lines if EMAIL.fullmatch(line.strip())]
+        addresses = [line.strip() for line in lines if EMAIL.fullmatch(line.strip())]
         if (len(addresses) == 1 and self.browser.pages == [page, center]
                 and (not linked or self.linked == (center, center.evaluate("performance.timeOrigin")))
                 and page.url.startswith(HOME) and center.url.startswith("https://accountscenter.meta.com/")
@@ -244,7 +244,7 @@ class Viewer:
                 continue
             for line in text.splitlines():
                 if EMAIL.fullmatch(line.strip()):
-                    addresses.add(line.strip().lower())
+                    addresses.add(line.strip())
         if self.browser.pages != [page] or not page.url.startswith(HOME):
             return None
         if not addresses and navigate:
@@ -274,12 +274,14 @@ class Viewer:
 class Controller:
     def __init__(self, root, viewer, probe=reachable):
         self.root, self.viewer, self.probe = root, viewer, probe
-        self.session = self.mask = self.candidate = self.proof = ""
+        self.session = self.email = self.candidate = self.proof = ""
         self.revision = str(uuid4())
         self.state, self.checked, self.last, self.online = "idle", 0, 0, False
         self.scope = None
 
     def close(self, state="idle"):
+        if state != "idle":
+            self.email, self.checked = "", 0
         self.viewer.stop()
         self.session = self.candidate = self.proof = ""
         self.state = state
@@ -290,9 +292,10 @@ class Controller:
             self.close()
 
     def observe(self, action, folder):
+        self.checked = 0
         address = self.viewer.address(navigate=action == "check")
         if not address:
-            self.state, self.mask, self.candidate = "verify", "", ""
+            self.state, self.email, self.candidate = "verify", "", ""
             return
         binding = folder / "binding.json"
         if binding.is_symlink():
@@ -306,11 +309,11 @@ class Controller:
         else:
             saved = None
             salt = self.salt
-        fp = hmac.new(bytes.fromhex(salt), address.encode(), hashlib.sha256).hexdigest()
-        self.mask = address[0] + "***@" + address.split("@")[1][0] + "***"
+        fp = hmac.new(bytes.fromhex(salt), address.lower().encode(), hashlib.sha256).hexdigest()
+        self.email = address
         if saved:
             if not hmac.compare_digest(fp, saved["fingerprint"]):
-                self.state, self.candidate = "mismatch", ""
+                self.state, self.candidate, self.email = "mismatch", "", ""
                 return
         elif action == "confirm" and hmac.compare_digest(self.candidate, fp):
             with binding.open("x") as out:
@@ -346,7 +349,7 @@ class Controller:
                     self.salt = secrets.token_hex(32)
                     self.viewer.start(folder / "profile")
                     self.session, self.revision = str(uuid4()), str(uuid4())
-                    self.state, self.mask = "login", ""
+                    self.state, self.email, self.checked = "login", "", 0
                     self.last = time.monotonic()
             elif not self.session:
                 return 409, {}
@@ -364,7 +367,7 @@ class Controller:
             else:
                 return 400, {}
         reply = dict(open=bool(self.session), session_id=self.session, state=self.state,
-                     revision=self.revision, proxy=self.online, mask=self.mask, checked_at=self.checked)
+                     revision=self.revision, proxy=self.online, email=self.email, checked_at=self.checked)
         if self.state == "verify" and isinstance(self.viewer.reason, str):
             reply["reason"] = self.viewer.reason
         if self.state == "verified" and self.proof:

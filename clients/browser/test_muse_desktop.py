@@ -26,8 +26,32 @@ class DesktopTests(unittest.TestCase):
         req = dict(scope="1" * 64, revision=self.ctrl.revision, session_id=self.ctrl.session)
         code, data = self.ctrl.handle(action, dict(req, **changes))
         self.assertEqual(code, status)
-        self.assertNotIn("sample@example.invalid", json.dumps(data))
+        self.assertNotIn("@", json.dumps({k: v for k, v in data.items() if k != "email"}))
+        if status != 200:
+            self.assertNotIn("email", data)
         return data
+
+    def test_owner_email_is_complete_and_memory_only(self):
+        email = "Sample+Owner@example.invalid"
+        self.viewer.address.return_value = email
+        self.call("open")
+        self.assertEqual(self.call("check")["email"], email)
+        self.assertEqual(self.call("close")["email"], email)
+        self.assertFalse(self.call("status")["checked_at"])
+        self.call("open")
+        self.call("check")
+        self.assertEqual(self.call("confirm")["email"], email)
+        self.call("close")
+        self.assertEqual(self.call("status")["email"], email)
+        self.assertNotIn("@", next(self.root.rglob("binding.json")).read_text())
+        self.restart()
+        self.assertFalse(self.call("status")["email"])
+        self.call("open")
+        self.viewer.address.return_value = email.lower()
+        self.assertEqual(self.call("check")["state"], "verified")
+        self.viewer.address.return_value = "another@example.invalid"
+        self.assertFalse(self.call("check")["email"])
+        self.assertFalse(self.call("close")["checked_at"])
 
     def test_binding_reopened_and_wrong_owner(self):
         initial = self.call("open")

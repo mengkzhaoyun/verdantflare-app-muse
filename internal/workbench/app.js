@@ -811,16 +811,17 @@ function desktopPanel(panel) {
       loading: "官网页面正在切换，请等待加载完成后再检查",
     };
     const messages = {
-      idle: data.checked_at ? "已保留登录资料，打开桌面后重新核验" : "首次登录请在远程桌面完成验证",
+      idle: data.checked_at ? "已绑定 · 登录资料已保留" :
+        data.email ? "上次识别 · 尚未确认绑定，请打开桌面重新检查" : "打开桌面后检查登录",
       login: "登录后在 Muse 首页点「检查登录」，将打开设置和 Meta 账户中心核验",
       verify: reasons[data.reason] || "未识别唯一账号，请从 Muse 设置打开「Meta 账户」，保留一个账户中心页面并等邮箱显示",
-      confirm: "请核对脱敏邮箱，确认后绑定当前账号",
-      verified: "登录已核验，图片和视频执行资格待验证",
+      confirm: "待确认 · 请核对完整邮箱，确认后绑定当前账号",
+      verified: "已绑定 · 登录已核验，图片和视频执行资格待验证",
       mismatch: "账号与原绑定不符，请切回原账号",
       offline: "内部代理不可用，已暂停连接",
       unavailable: "远程桌面不可用，请稍后重试",
     };
-    title.textContent = "Muse 账号" + (data.mask ? " · " + data.mask : "");
+    title.textContent = "Muse 账号" + (data.email ? " · " + data.email : "");
     const proxy = data.proxy ? "上次代理检查通过" : "登录前检查代理";
     detail.textContent = [messages[data.state] || "状态待核实", proxy,
       data.checked_at ? "上次核验 " + new Date(data.checked_at * 1000).toLocaleString() : ""].filter(Boolean).join(" · ");

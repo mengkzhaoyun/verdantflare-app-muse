@@ -32,7 +32,7 @@ type desktopState struct {
 	State    string `json:"state"`
 	Proxy    bool   `json:"proxy"`
 	Reason   string `json:"reason,omitempty"`
-	Mask     string `json:"mask,omitempty"`
+	Email    string `json:"email,omitempty"`
 	Checked  int64  `json:"checked_at,omitempty"`
 }
 
@@ -51,6 +51,7 @@ func desktopRoutes(mux *http.ServeMux, sc core.Scope, socket string, db *core.St
 	for path, act := range map[string]string{"GET /v1/desktop": "status", "POST /v1/desktop/open": "open", "POST /v1/desktop/check": "check", "POST /v1/desktop/confirm": "confirm", "POST /v1/desktop/close": "close"} {
 		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "private, no-store")
 			fail := func(status int, code string) {
 				w.WriteHeader(status)
 				json.NewEncoder(w).Encode(map[string]string{"code": code})
@@ -136,6 +137,9 @@ func desktopRoutes(mux *http.ServeMux, sc core.Scope, socket string, db *core.St
 					fail(503, "DESKTOP_UNAVAILABLE")
 					return
 				}
+			}
+			if st.State != "confirm" && st.State != "verified" && st.State != "idle" {
+				st.Email = ""
 			}
 			json.NewEncoder(w).Encode(st)
 		})
