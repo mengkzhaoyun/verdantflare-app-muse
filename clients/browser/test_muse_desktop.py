@@ -1,8 +1,9 @@
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from muse_desktop import Controller
 
@@ -96,6 +97,58 @@ class DesktopTests(unittest.TestCase):
         binding.write_text('{"salt":"","fingerprint":""}')
         with self.assertRaises(ValueError):
             self.call("check")
+
+    def test_interrupted_binding_never_publishes_partial_owner(self):
+        self.call("open")
+        self.call("check")
+        with patch("muse_desktop.os.fsync", side_effect=OSError("storage unavailable")):
+            with self.assertRaises(OSError):
+                self.call("confirm")
+        self.ctrl.close("unavailable")
+        self.assertFalse(list(self.root.rglob("binding*")))
+        self.restart()
+        self.call("open")
+        self.assertEqual(self.call("check")["state"], "confirm")
+        self.assertEqual(self.call("confirm")["state"], "verified")
+        binding, = self.root.rglob("binding*")
+        self.assertEqual(binding.name, "binding.json")
+
+    def test_partial_write_does_not_block_next_confirmation(self):
+        def interrupted_dump(value, stream):
+            stream.write('{"salt":')
+            raise OSError("write interrupted")
+
+        self.call("open")
+        self.call("check")
+        with patch("muse_desktop.json.dump", side_effect=interrupted_dump):
+            with self.assertRaises(OSError):
+                self.call("confirm")
+        self.ctrl.close("unavailable")
+        self.assertFalse(list(self.root.rglob("binding*")))
+        self.restart()
+        self.call("open")
+        self.assertEqual(self.call("check")["state"], "confirm")
+        self.assertEqual(self.call("confirm")["state"], "verified")
+
+    def test_binding_publication_never_replaces_another_owner(self):
+        self.call("open")
+        self.call("check")
+        original = json.dumps(dict(salt="a" * 64, fingerprint="b" * 64))
+        link = os.link
+
+        def concurrent_write(source, destination):
+            destination.write_text(original)
+            link(source, destination)
+
+        with patch("muse_desktop.os.link", side_effect=concurrent_write):
+            with self.assertRaises(FileExistsError):
+                self.call("confirm")
+        self.ctrl.close("unavailable")
+        binding, = self.root.rglob("binding*")
+        self.assertEqual(binding.read_text(), original)
+        self.restart()
+        self.call("open")
+        self.assertEqual(self.call("check")["state"], "mismatch")
 
     def test_changed_during_confirmation(self):
         self.call("open")

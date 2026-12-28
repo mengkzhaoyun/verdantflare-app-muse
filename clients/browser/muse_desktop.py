@@ -5,6 +5,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 import re
 import secrets
 import select
@@ -317,10 +318,17 @@ class Controller:
                 self.state, self.candidate, self.email = "mismatch", "", ""
                 return
         elif action == "confirm" and hmac.compare_digest(self.candidate, fp):
-            with binding.open("x") as out:
-                json.dump(dict(salt=salt, fingerprint=fp), out)
-                out.flush()
-                os.fsync(out.fileno())
+            # Publish only a fully written fingerprint. A concurrent owner
+            # must never be replaced, even between the check and publication.
+            temp = NamedTemporaryFile("w", dir=folder, prefix="binding-", delete=False)
+            try:
+                with temp as out:
+                    json.dump(dict(salt=salt, fingerprint=fp), out)
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.link(temp.name, binding)
+            finally:
+                Path(temp.name).unlink(missing_ok=True)
         else:
             self.candidate, self.state = fp, "confirm"
             return
