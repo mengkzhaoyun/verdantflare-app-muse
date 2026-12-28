@@ -1,5 +1,7 @@
 """Private stdin from the isolated managed process regression only."""
 import json
+import os
+import site
 import sys
 from pathlib import Path
 
@@ -21,6 +23,25 @@ def denied(status, action, *args):
 
 cfg = json.load(sys.stdin)
 scope = ProjectScope("org", "owner", "project", "local")
+if checkout := os.environ.get("MUSE_DOMAIN_CHECKOUT"):
+    if deps := os.environ.get("MUSE_TEST_DEPS"):
+        site.addsitedir(deps)
+    sys.path.insert(0, str(Path(checkout) / "verdantflare-app-video/services/video-mcp-server"))
+    from app.channel_catalog import read_directory, validate_directory
+
+    # The generic dashboard carries no project identity. It must not get
+    # personal capabilities just because it has a service credential.
+    unscoped = read_directory("muse", cfg["origin"], cfg["video"])
+    assert unscoped["state"] == "unavailable"
+    headers = {"Authorization": "Bearer " + cfg["video"], "X-Caller-Id": "video-mcp",
+               "X-Organization-Id": scope.organization_id, "X-User-Id": scope.user_id,
+               "X-Project-Id": scope.project_id}
+    with httpx.Client(trust_env=False, follow_redirects=False, timeout=3) as client:
+        response = client.get(cfg["origin"] + "/v1/capabilities", headers=headers)
+        assert response.status_code == 200 and "no-store" in response.headers["cache-control"]
+        catalog = validate_directory(response.json(), "muse")
+        assert catalog["version"] and catalog["capabilities"] == []
+
 for media, other, filename, size in (
         ("image", "video", "I5-iceland.webp", (2048, 1152)),
         ("video", "image", "V4-iceland-original.mp4", (1280, 720))):

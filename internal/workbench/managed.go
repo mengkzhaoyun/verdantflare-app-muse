@@ -2,6 +2,7 @@ package workbench
 
 import (
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"github.com/verdantflarehub/verdantflare-app-muse/internal/channel"
 	"github.com/verdantflarehub/verdantflare-app-muse/internal/core"
@@ -77,12 +78,16 @@ func ManagedWithBudget(db *core.Store, sc core.Scope, c Credentials, imageBudget
 		w.WriteHeader(200)
 	})
 	mux.HandleFunc("GET /v1/capabilities", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "private, no-store")
 		if _, err := handler.Authenticate(r); err != nil {
 			http.Error(w, "forbidden", 403)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"schema_version":1,"channel_id":"muse","capabilities":[]}`))
+		// A closed catalog is still a valid directory for both MCP clients.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"schema_version": 1, "channel_id": "muse", "version": studioVersion, "capabilities": []any{},
+		})
 	})
 	mux.Handle("/", orders)
 	return management, mux, nil

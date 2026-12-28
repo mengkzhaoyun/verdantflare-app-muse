@@ -159,9 +159,27 @@ func TestManagedRestart(t *testing.T) {
 		probe(api, path, vid, video, 403, "X-User-Id", "other")
 		probe(api, path, vid, video, 403, "X-Organization-Id", "other")
 		probe(api, "/v1/capabilities", "", "", 403)
-		if !strings.Contains(probe(api, "/v1/capabilities", vid, video, 200), `"capabilities":[]`) {
-			t.Fatal("unexpected model")
+		for caller, key := range map[string]string{image: img, video: vid} {
+			const path = "/v1/capabilities"
+			for _, header := range []string{"X-Project-Id", "X-User-Id", "X-Organization-Id"} {
+				probe(api, path, key, caller, 403, header, "")
+				probe(api, path, key, caller, 403, header, "other")
+			}
+			probe(api, path, mg, caller, 403)
+			var directory struct {
+				Schema       int    `json:"schema_version"`
+				Channel      string `json:"channel_id"`
+				Version      string
+				Capabilities []json.RawMessage
+			}
+			check(t, json.Unmarshal([]byte(probe(api, path, key, caller, 200)), &directory))
+			if directory.Schema != 1 || directory.Channel != "muse" || directory.Version != studioVersion ||
+				directory.Capabilities == nil || len(directory.Capabilities) != 0 {
+				t.Fatal("expected versioned, empty Muse directory")
+			}
 		}
+		probe(api, "/v1/capabilities", img, video, 403)
+		probe(api, "/v1/capabilities", vid, image, 403)
 		if !strings.Contains(probe(api, "/v1/calls/by-idempotency/film", vid, video, 200), clip) {
 			t.Fatal("lost order")
 		}
