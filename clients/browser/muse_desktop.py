@@ -278,6 +278,7 @@ class Controller:
         self.revision = str(uuid4())
         self.state, self.checked, self.last, self.online = "idle", 0, 0, False
         self.scope = None
+        self.verification_id = ""
 
     def close(self, state="idle"):
         if state != "idle":
@@ -324,6 +325,9 @@ class Controller:
             self.candidate, self.state = fp, "confirm"
             return
         self.state, self.checked, self.candidate = "verified", int(time.time()), ""
+        # This nonce links the idle display to the last successful ledger
+        # acknowledgement. It is not account proof and cannot register an owner.
+        self.verification_id = str(uuid4())
         # Only the private controller returns this session proof. Do not use
         # the email, the salt, or the binding fingerprint as an order key.
         return hmac.new(bytes.fromhex(salt), b"muse-orders-v1:" + fp.encode(), hashlib.sha256).hexdigest()
@@ -370,6 +374,8 @@ class Controller:
                      revision=self.revision, proxy=self.online, email=self.email, checked_at=self.checked)
         if self.state == "verify" and isinstance(self.viewer.reason, str):
             reply["reason"] = self.viewer.reason
+        if self.checked and self.state in ("verified", "idle"):
+            reply["verification_id"] = self.verification_id
         if self.state == "verified" and self.proof:
             reply["account_proof"] = self.proof
         return 200, reply

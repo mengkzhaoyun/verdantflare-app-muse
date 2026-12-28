@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"sync/atomic"
 	"time"
 
 	"github.com/verdantflarehub/verdantflare-app-muse/internal/core"
@@ -48,6 +49,9 @@ func desktopRoutes(mux *http.ServeMux, sc core.Scope, socket string, db *core.St
 	client := &http.Client{Transport: transport, Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	identity, _ := json.Marshal([]string{sc.Org, sc.User, sc.Project})
 	scope := fmt.Sprintf("%x", sha256.Sum256(identity))
+	// Only remember a successful registration or lookup for this installation.
+	// Browser verification can survive a failed ledger write or gateway restart.
+	var acknowledged atomic.Pointer[string]
 	for path, act := range map[string]string{"GET /v1/desktop": "status", "POST /v1/desktop/open": "open", "POST /v1/desktop/check": "check", "POST /v1/desktop/confirm": "confirm", "POST /v1/desktop/close": "close"} {
 		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -95,7 +99,8 @@ func desktopRoutes(mux *http.ServeMux, sc core.Scope, socket string, db *core.St
 			}
 			var reply struct {
 				desktopState
-				Proof string `json:"account_proof"`
+				Proof          string `json:"account_proof"`
+				VerificationID string `json:"verification_id"`
 			}
 			st := &reply.desktopState
 			dec := json.NewDecoder(io.LimitReader(res.Body, 2048))
@@ -136,6 +141,14 @@ func desktopRoutes(mux *http.ServeMux, sc core.Scope, socket string, db *core.St
 				} else if bindErr != nil {
 					fail(503, "DESKTOP_UNAVAILABLE")
 					return
+				} else if sessionID.MatchString(reply.VerificationID) {
+					id := reply.VerificationID
+					acknowledged.Store(&id)
+				}
+			}
+			if st.State == "idle" && st.Checked > 0 {
+				if id := acknowledged.Load(); id == nil || *id != reply.VerificationID {
+					st.Checked = 0
 				}
 			}
 			if st.State != "confirm" && st.State != "verified" && st.State != "idle" {
