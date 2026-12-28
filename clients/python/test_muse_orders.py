@@ -38,6 +38,29 @@ class OrdersTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         orders.status("call")
 
+    def test_controls_rejected_only_for_new_submissions(self):
+        for media in ("image", "video"):
+            sent = []
+
+            def reply(req):
+                sent.append(req.method)
+                self.assertEqual(req.url.path, "/v1/calls/by-idempotency/k")
+                encoded = req.headers["X-Muse-Expected-Intent"]
+                self.assertEqual(json.loads(encoded)["input_sha256"], sha256(b'{"budget_limit":null}').hexdigest())
+                return httpx.Response(200, json=receipt(media),
+                                      headers={"X-Muse-Verified-Intent-SHA256": sha256(encoded.encode()).hexdigest()})
+
+            orders = self.client(media, reply)
+            args = dict(task="t", key="k", account="a", model="m", operation="generate")
+            for field in ("budget_limit", "budget_unit", "price_ceiling", "budget_per_call", "total_budget",
+                          "points", "platform_points", "budget", "quote_id", "approval", "approved",
+                          "approval_id", "budget_approved"):
+                with self.subTest(media=media, field=field), self.assertRaisesRegex(ValueError, "unsupported_parameter"):
+                    orders.submit(**args, parameters={field: None})
+            self.assertEqual(sent, [])
+            self.assertEqual(orders.recover(**args, parameters={"budget_limit": None}), receipt(media))
+            self.assertEqual(sent, ["GET"])
+
     def test_invalid_queries_stop(self):
         valid = receipt("image")
         for change in [dict(call_id="wrong"), dict(media="video"), dict(schema_version=True),

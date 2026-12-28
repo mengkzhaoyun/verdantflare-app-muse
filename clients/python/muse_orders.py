@@ -6,6 +6,13 @@ import re
 import httpx
 
 
+_RETIRED_CONTROLS = frozenset({
+    "budget_limit", "budget_unit", "price_ceiling", "budget_per_call", "total_budget",
+    "points", "platform_points", "budget", "quote_id", "approval", "approved",
+    "approval_id", "budget_approved",
+})
+
+
 def _unique_fields(pairs):
     fields = dict(pairs)
     if len(fields) != len(pairs):
@@ -74,6 +81,9 @@ class Orders:
         return self.by_key(key, expected=body)
 
     def submit(self, *, task, key, account, model, operation, parameters):
+        # Old orders still need their original digest for read-only recovery.
+        if not isinstance(parameters, dict) or not _RETIRED_CONTROLS.isdisjoint(parameters):
+            raise ValueError("unsupported_parameter")
         body = self._intent(task=task, key=key, account=account, model=model,
                             operation=operation, parameters=parameters)
         # A missing reply never authorizes a second POST.
