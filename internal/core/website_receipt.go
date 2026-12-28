@@ -18,9 +18,13 @@ var errHistoricalJob = fmt.Errorf("previously bound job: %w", ErrConflict)
 
 var websiteCall = regexp.MustCompile("^call_[0-9a-f]{32}$")
 
+func validWebsiteJob(media Media, job string) bool {
+	return media == Image && websiteCall.MatchString(job) || media == Video && revisionID.MatchString(job)
+}
+
 func (w WebsiteTrace) valid(media Media) bool {
 	return valid(w.Thread) && revisionID.MatchString(w.Message) && revisionID.MatchString(w.Execution) &&
-		(media == Image && websiteCall.MatchString(w.Job) || media == Video && revisionID.MatchString(w.Job))
+		validWebsiteJob(media, w.Job)
 }
 
 func (w WebsiteTrace) digest(c Call) string {

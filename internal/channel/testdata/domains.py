@@ -128,9 +128,7 @@ def check(domain, field, adapter, server, sample):
                 assert receipt["state"] == "queued" and receipt["accepted"] is None
                 print(domain, "recover OK")
                 return
-            expected_job = "fixture-" + domain
-            if cfg["fault"] == "timeout":
-                expected_job = ("call_" + "a" * 32 if domain == "image" else "00000000-0000-4000-8000-000000000003")
+            expected_job = "call_" + "a" * 32 if domain == "image" else "00000000-0000-4000-8000-000000000003"
             if cfg["phase"] in (domain + "-unknown", domain + "-running"):
                 live = cfg["phase"].endswith("-running")
                 state = "running" if live else "acceptance_unknown"

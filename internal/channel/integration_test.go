@@ -181,10 +181,7 @@ func runDomainLoopback(t *testing.T, checkout, samples, fault string) {
 		must(t, err)
 		data, err := os.ReadFile(filepath.Join(samples, f.name))
 		must(t, err)
-		job := "fixture-" + f.domain
-		if fault == "timeout" {
-			job = map[string]string{"image": "call_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "video": "00000000-0000-4000-8000-000000000003"}[f.domain]
-		}
+		job := map[string]string{"image": "call_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "video": "00000000-0000-4000-8000-000000000003"}[f.domain]
 		web := newOfflineWebsite(r, c.ID, job, f.mime, data)
 		web.bodies[0] = data[:len(data)/2]
 		websites[f.domain] = web

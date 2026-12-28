@@ -156,7 +156,9 @@ func (s *Store) DispatchWebsite(ctx context.Context, r Request, data []byte, ref
 		if err != nil {
 			return err
 		}
-		if receipt.WebsiteIntent != expected {
+		// A delegation call is not a video project. Apply the same job
+		// check to direct acceptances and independently pinned traces.
+		if receipt.WebsiteIntent != expected || (receipt.Job != "" && !validWebsiteJob(expected.Media, receipt.Job)) {
 			return ErrConflict
 		}
 		// A disconnected caller must not discard a verified acceptance.

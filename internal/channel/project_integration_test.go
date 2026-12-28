@@ -158,10 +158,7 @@ func runProjectLoopback(t *testing.T, mode string) {
 			must(t, err)
 			parts = append(parts, second)
 		}
-		job := "local-" + string(p.Media)
-		if mode == "edit" {
-			job = map[core.Media]string{core.Image: "call_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", core.Video: "00000000-0000-4000-8000-000000000006"}[p.Media]
-		}
+		job := map[core.Media]string{core.Image: "call_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", core.Video: "00000000-0000-4000-8000-000000000006"}[p.Media]
 		web := newOfflineWebsite(req, p.ID, job, mime, parts...)
 		if len(refs) == 2 {
 			if e := h.Store.DispatchWebsite(ctx, req, data, []core.ReferenceData{refs[1], refs[0]}, web); !errors.Is(e, core.ErrIntegrity) || web.sends != 0 {

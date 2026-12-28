@@ -85,6 +85,7 @@ func TestWebsiteHandoff(t *testing.T) {
 					}
 				}
 				f := queuedSession(t, s, r)
+				job := map[Media]string{Image: "call_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Video: "00000000-0000-4000-8000-000000000003"}[media]
 				send, cancel := context.WithCancel(ctx)
 				defer cancel()
 				f.submit = func(w WebsiteIntent, src []byte, refs []ReferenceData) (WebsiteAcceptance, error) {
@@ -92,7 +93,7 @@ func TestWebsiteHandoff(t *testing.T) {
 						t.Fatal("inputs changed")
 					}
 					cancel()
-					return WebsiteAcceptance{WebsiteIntent: w, Job: "original-job"}, nil
+					return WebsiteAcceptance{WebsiteIntent: w, Job: job}, nil
 				}
 				must(t, s.DispatchWebsite(send, r, nil, nil, f))
 				must(t, s.Close())
@@ -100,7 +101,7 @@ func TestWebsiteHandoff(t *testing.T) {
 				expect(t, s.DispatchWebsite(ctx, r, nil, nil, f), ErrState)
 				c, err := s.ByKey(ctx, r.Scope, r.Key)
 				must(t, err)
-				if c.State != Running || c.Job != "original-job" || f.sends != 1 || f.inspections != 1 {
+				if c.State != Running || c.Job != job || f.sends != 1 || f.inspections != 1 {
 					t.Fatal(c)
 				}
 			})
@@ -116,7 +117,7 @@ func TestWebsiteUnconfirmed(t *testing.T) {
 			r.Model = "muse-video-2"
 			f := queuedSession(t, s, r)
 			f.submit = func(w WebsiteIntent, _ []byte, _ []ReferenceData) (WebsiteAcceptance, error) {
-				a := WebsiteAcceptance{WebsiteIntent: w, Job: "job"}
+				a := WebsiteAcceptance{WebsiteIntent: w, Job: "00000000-0000-4000-8000-000000000003"}
 				switch reason {
 				case "disconnected":
 					return a, io.EOF
@@ -138,6 +139,38 @@ func TestWebsiteUnconfirmed(t *testing.T) {
 			must(t, err)
 			if c.State != Unknown || c.Job != "" || c.Accepted != nil || f.sends != 1 {
 				t.Fatal(c)
+			}
+		})
+	}
+}
+
+func TestWebsiteDirectReceiptMedia(t *testing.T) {
+	for _, tc := range []struct {
+		media Media
+		job   string
+	}{
+		{Video, "call_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		{Image, "00000000-0000-4000-8000-000000000003"},
+		{Video, "video-projects"},
+		{Image, "call_short"},
+	} {
+		t.Run(string(tc.media)+"-"+tc.job, func(t *testing.T) {
+			ctx := t.Context()
+			s, path := setup(t)
+			r := request(tc.media, "direct")
+			r.Model = "muse-" + string(tc.media) + "-2"
+			f := queuedSession(t, s, r)
+			f.submit = func(w WebsiteIntent, _ []byte, _ []ReferenceData) (WebsiteAcceptance, error) {
+				return WebsiteAcceptance{WebsiteIntent: w, Job: tc.job}, nil
+			}
+			expect(t, s.DispatchWebsite(ctx, r, nil, nil, f), ErrConflict)
+			must(t, s.Close())
+			s = database(t, path)
+			expect(t, s.DispatchWebsite(ctx, r, nil, nil, f), ErrState)
+			c, err := s.ByKey(ctx, r.Scope, r.Key)
+			must(t, err)
+			if c.State != Unknown || c.Job != "" || c.Accepted != nil || c.Reason != "submission_unknown" || f.sends != 1 || f.inspections != 1 {
+				t.Fatal("invalid job bound or sent again")
 			}
 		})
 	}

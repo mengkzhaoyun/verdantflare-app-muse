@@ -128,9 +128,7 @@ def check(domain):
     with httpx.Client(base_url=cfg["url"], headers={"X-Test": domain},
                       transport=transport, trust_env=False) as client:
         orders = Orders(client, domain)
-        expected_job = "local-" + domain
-        if cfg["mode"] == "edit":
-            expected_job = "call_" + "b" * 32 if is_image else "00000000-0000-4000-8000-000000000006"
+        expected_job = "call_" + "b" * 32 if is_image else "00000000-0000-4000-8000-000000000006"
         if cfg["phase"].startswith(domain + "-"):
             from atomic_history import check_local_history
             if is_image:

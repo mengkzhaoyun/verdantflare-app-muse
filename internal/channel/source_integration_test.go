@@ -35,7 +35,11 @@ func TestSourceLoopback(t *testing.T) {
 		if r.Media == core.Video {
 			mime = "video/mp4"
 		}
-		web := newOfflineWebsite(r, c.ID, r.Key, mime, data)
+		job := "call_" + digest([]byte(r.Key))[:32]
+		if r.Media == core.Video {
+			job = "00000000-0000-4000-8000-000000000007"
+		}
+		web := newOfflineWebsite(r, c.ID, job, mime, data)
 		must(t, host.Store.DispatchWebsite(ctx, r, nil, nil, web))
 		must(t, host.Store.RecoverOriginals(ctx, r, web))
 		if web.sends != 1 || web.reads != 1 {
