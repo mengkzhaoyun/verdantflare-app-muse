@@ -75,6 +75,17 @@ try:
     center.goto("https://accountscenter.meta.com.example.invalid/")
     assert viewer.address() is None
     center.close()
+    page.goto("https://muse.ai/settings")
+    page.evaluate("""() => {
+        document.querySelector('dialog').close();
+        document.body.insertAdjacentHTML('beforeend',
+            '<button aria-label="设置" onclick="this.nextElementSibling.hidden=false"></button>' +
+            '<div role="menu" hidden><div role="menuitem" onclick="document.body.firstElementChild.show()">设置<br>Ctrl+,</div></div>');
+    }""")
+    assert viewer.address() is None
+    assert viewer.address(navigate=True) == "sample@example.invalid", viewer.reason
+    assert viewer.address() == "sample@example.invalid"
+    viewer.browser.pages[1].close()
 finally:
     viewer.stop()
 assert not viewer.running()

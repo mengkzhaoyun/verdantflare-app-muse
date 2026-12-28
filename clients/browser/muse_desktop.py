@@ -133,6 +133,7 @@ class Viewer:
         # Meta opens a separate tab with no opener or referrer. Record only the
         # trusted click time, in this Muse document, never the account label.
         self.home = page
+        self.linked = None
         page.add_init_script(r"""
           if (window === top && location.origin === 'https://muse.ai') {
             let clicked = 0;
@@ -140,37 +141,97 @@ class Viewer:
             addEventListener('click', event => {
               if (!event.isTrusted) return;
               const button = event.target.closest?.('[role=dialog] [role=button], [role=dialog] button');
-              clicked = button && /^Meta\s*(账户|帳戶|账号|account)$/i.test(
-                button.innerText.split('\n')[0].trim()) ? Date.now() : 0;
+              if (button && /^Meta\s*(账户|帳戶|账号|account)$/i.test(
+                button.innerText.split('\n')[0].trim())) clicked = Date.now();
             }, true);
           }
         """)
 
+    def open_center(self, page):
+        # Only a check can navigate. Never traverse login, consent or
+        # account selection screens, and never change tabs during confirmation.
+        from playwright.sync_api import Error
+        settings = re.compile(r"^(设置|設定|Settings)$", re.I)
+        dialog = page.locator('[role=dialog]:visible')
+        menu = page.locator('[role=menu]:visible')
+        try:
+            if not dialog.count():
+                if not menu.count():
+                    page.get_by_role("button", name=settings).click(timeout=1800)
+                item = menu.locator('[role=menuitem]:visible').filter(
+                    has_text=re.compile(r"^(设置|設定|Settings)(?:$|\s|Ctrl|⌘)", re.I))
+                item.click(timeout=1500)
+            button = dialog.locator('[role=button]:visible, button:visible').filter(
+                has_text=re.compile(r"^Meta\s*(账户|帳戶|账号|account)", re.I))
+            button.wait_for(timeout=1800)
+            if (not page.url.startswith(HOME) or self.browser.pages != [page] or
+                    not re.fullmatch(r"Meta\s*(账户|帳戶|账号|account)",
+                                     button.inner_text(timeout=500).splitlines()[0].strip(), re.I)):
+                return None
+            self.reason = "center"
+            with self.browser.expect_page(timeout=3500) as popup:
+                button.click(timeout=1500)
+            center = popup.value
+            center.wait_for_url("https://accountscenter.meta.com/**", wait_until="commit", timeout=2500)
+            self.linked = (center, center.evaluate("performance.timeOrigin"))
+            return center
+        except Error:
+            return None
+
     def center_address(self, page, center):
+        self.reason = "center"
         if not center.url.startswith("https://accountscenter.meta.com/"):
             return None
         click = page.evaluate("window.__museAccountClick || 0")
-        if not click:
+        self.reason = "source"
+        linked = self.linked == (center, center.evaluate("performance.timeOrigin"))
+        if not click and not linked:
+            return None
+        if linked:
+            click = 0
+        self.reason = "overview"
+        from playwright.sync_api import TimeoutError
+        try:
+            center.locator('[role=listitem] a[href*="account_overview"]:visible').first.wait_for(timeout=3200)
+        except TimeoutError:
             return None
         lines = center.evaluate(r"""click => {
           if (location.origin !== 'https://accountscenter.meta.com' || location.pathname !== '/' ||
-              performance.timeOrigin < click - 100 || performance.timeOrigin > click + 15000) return [];
-          const links = [...document.querySelectorAll('[role=list] [role=listitem] a[role=link]')]
+              (click && (performance.timeOrigin < click - 100 || performance.timeOrigin > click + 15000))) return [];
+          const links = [...document.querySelectorAll('[role=listitem] a[href]')]
             .filter(a => a.origin === location.origin && a.pathname === '/account_overview/' &&
               a.checkVisibility({opacityProperty:true, visibilityProperty:true}) && a.getClientRects().length);
           return links.length === 1 ? links[0].innerText.split('\n') : [];
         }""", click)
+        self.reason = "email"
         addresses = [line.strip().lower() for line in lines if EMAIL.fullmatch(line.strip())]
         if (len(addresses) == 1 and self.browser.pages == [page, center]
-                and page.evaluate("window.__museAccountClick || 0") == click):
+                and (not linked or self.linked == (center, center.evaluate("performance.timeOrigin")))
+                and page.url.startswith(HOME) and center.url.startswith("https://accountscenter.meta.com/")
+                and (linked or page.evaluate("window.__museAccountClick || 0") == click)):
             return addresses[0]
         return None
 
-    def address(self):
+    def address(self, navigate=False):
+        from playwright.sync_api import Error
+        self.reason = "settings"
+        try:
+            # The Unix socket loop can be idle throughout interactive navigation.
+            # Flush pending page and navigation events before taking a snapshot.
+            self.home.evaluate("1")
+            return self.read_address(navigate)
+        except Error:
+            self.reason = "loading"
+            return None
+
+    def read_address(self, navigate):
         # Read only an email exposed by the visible account/settings UI.
         # Never inspect login inputs, cookies, local storage or private app state.
         pages = self.browser.pages
-        if len(pages) not in (1, 2) or pages[0] != self.home or not pages[0].url.startswith(HOME):
+        if len(pages) not in (1, 2):
+            self.reason = "tabs"
+            return None
+        if pages[0] != self.home or not pages[0].url.startswith(HOME):
             return None
         page = pages[0]
         if len(pages) == 2:
@@ -184,7 +245,13 @@ class Viewer:
             for line in text.splitlines():
                 if EMAIL.fullmatch(line.strip()):
                     addresses.add(line.strip().lower())
-        return addresses.pop() if len(addresses) == 1 and page.url.startswith(HOME) else None
+        if self.browser.pages != [page] or not page.url.startswith(HOME):
+            return None
+        if not addresses and navigate:
+            center = self.open_center(page)
+            if center:
+                return self.center_address(page, center)
+        return addresses.pop() if len(addresses) == 1 else None
 
     def stop(self):
         if self.fit:
@@ -223,7 +290,7 @@ class Controller:
             self.close()
 
     def observe(self, action, folder):
-        address = self.viewer.address()
+        address = self.viewer.address(navigate=action == "check")
         if not address:
             self.state, self.mask, self.candidate = "verify", "", ""
             return
@@ -298,6 +365,8 @@ class Controller:
                 return 400, {}
         reply = dict(open=bool(self.session), session_id=self.session, state=self.state,
                      revision=self.revision, proxy=self.online, mask=self.mask, checked_at=self.checked)
+        if self.state == "verify" and isinstance(self.viewer.reason, str):
+            reply["reason"] = self.viewer.reason
         if self.state == "verified" and self.proof:
             reply["account_proof"] = self.proof
         return 200, reply

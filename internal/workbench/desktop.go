@@ -31,6 +31,7 @@ type desktopState struct {
 	Revision string `json:"revision"`
 	State    string `json:"state"`
 	Proxy    bool   `json:"proxy"`
+	Reason   string `json:"reason,omitempty"`
 	Mask     string `json:"mask,omitempty"`
 	Checked  int64  `json:"checked_at,omitempty"`
 }
@@ -101,6 +102,11 @@ func desktopRoutes(mux *http.ServeMux, sc core.Scope, socket string, db *core.St
 				(st.Open && !sessionID.MatchString(st.Session)) || (!st.Open && st.Session != "") {
 				fail(503, "DESKTOP_UNAVAILABLE")
 				return
+			}
+			switch st.Reason {
+			case "settings", "tabs", "source", "center", "overview", "email", "loading":
+			default:
+				st.Reason = ""
 			}
 			switch st.State {
 			case "idle", "login", "verify", "confirm", "verified", "mismatch", "offline", "unavailable":

@@ -801,10 +801,19 @@ function desktopPanel(panel) {
   function render(data) {
     current = data;
     actions.replaceChildren();
+    const reasons = {
+      settings: "请回到 Muse 官网首页，等左下角菜单出现后再检查登录",
+      tabs: "远程桌面有多个页面，请只保留 Muse 和一个 Meta 账户中心",
+      source: "未关联到 Muse 的设置入口，请关闭账户中心，在 Muse 首页重新检查登录",
+      center: "请完成官网登录并返回 Muse 首页，再检查登录",
+      overview: "账户概览还未显示，请等待账户中心首页加载完成后再检查",
+      email: "账户概览中未找到唯一的完整邮箱，请检查是否选中了正确的 Meta 账户",
+      loading: "官网页面正在切换，请等待加载完成后再检查",
+    };
     const messages = {
       idle: data.checked_at ? "已保留登录资料，打开桌面后重新核验" : "首次登录请在远程桌面完成验证",
-      login: "登录后点左下角菜单 → 设置 → 通用 → Meta 账户，保持账户中心打开，再检查登录",
-      verify: "未识别唯一账号，请从 Muse 设置打开「Meta 账户」，保留一个账户中心页面并等邮箱显示",
+      login: "登录后在 Muse 首页点「检查登录」，将打开设置和 Meta 账户中心核验",
+      verify: reasons[data.reason] || "未识别唯一账号，请从 Muse 设置打开「Meta 账户」，保留一个账户中心页面并等邮箱显示",
       confirm: "请核对脱敏邮箱，确认后绑定当前账号",
       verified: "登录已核验，图片和视频执行资格待验证",
       mismatch: "账号与原绑定不符，请切回原账号",
@@ -831,6 +840,7 @@ function desktopPanel(panel) {
     for (const node of actions.children) node.disabled = true;
     const popup = action === "open" ? window.open("about:blank", "_blank") : null;
     if (popup) popup.opener = null;
+    if (action === "check") detail.textContent = "正在核对 Muse 与 Meta 账户中心…";
     if (action === "open") detail.textContent = "正在通过内部代理启动专属浏览器…";
     try {
       const data = action === "status"
