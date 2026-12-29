@@ -465,7 +465,7 @@ func TestProjectImageMCP(t *testing.T) {
 		}
 		pending, e := h.Store.Pending(ctx, sc)
 		must(t, e)
-		if len(pending) != 3 || posts.Load() != 3 {
+		if len(pending) != 3+n || posts.Load() != int32(3+n) {
 			t.Fatal("missing or duplicate orders", len(pending))
 		}
 		for _, item := range pending {
@@ -484,7 +484,7 @@ func TestProjectImageMCP(t *testing.T) {
 				}
 			}
 			switch item.Key {
-			case "edit":
+			case "edit", "source-only":
 				if task.Purpose != "edit" || task.Artifact == "" || len(task.References) != 0 {
 					t.Fatal("lost source")
 				}

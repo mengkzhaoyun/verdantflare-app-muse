@@ -19,15 +19,19 @@ async def exercise(cfg, work, sc, fixture_for):
                       MUSE_IMAGE_TOKEN="m"*32, MUSE_ORIGIN=cfg["url"], MUSE_ACCOUNT="project-account",
                       MUSE_ORG=sc.organization_id, MUSE_USER=sc.user_id, MUSE_PROJECT=sc.project_id,
                       MUSE_IMAGE_STUDIO_ENDPOINT=lake.endpoint, MUSE_IMAGE_IMPORT_TOKEN=lake.token,
-                      MUSE_IMAGE_PROJECT_REVISION=sc.revision_id, MUSE_IMAGE_REFERENCE_LIMIT="2")
+                      MUSE_IMAGE_PROJECT_REVISION=sc.revision_id)
+    os.environ.pop("MUSE_IMAGE_REFERENCE_LIMIT", None)
+    if not cfg["restart"]:
+        os.environ["MUSE_IMAGE_REFERENCE_LIMIT"] = "2"
     from src import server, tasks
     from muse_studio import StudioProjectReader
     server.tasks = tasks.TaskStore(work / "image.db")
     calls = []
+    replay = cfg["restart"]
 
     def respond(request):
         calls.append(request.method)
-        assert not cfg["restart"], "replay downloaded source"
+        assert not replay, "replay downloaded source"
         if request.method == "GET":
             return (gold if gold.version in request.url.path else lake).respond(request)
         rpc = json.loads(request.content)
@@ -63,6 +67,11 @@ async def exercise(cfg, work, sc, fixture_for):
             auth.return_value = {}
             assert (await invoke("edit", "denied", source_artifact_id=base))["isError"]
             auth.return_value = actor
+            if cfg["restart"]:
+                # Without a verified limit, new reference orders stop before Studio.
+                assert (await invoke("create", "new-refs", reference_artifact_ids=[ref]))["isError"]
+                assert (await invoke("edit", "new-mixed", source_artifact_id=base,
+                                     reference_artifact_ids=[ref]))["isError"]
             assert not calls
             for tool, key, fields in [
                     ("edit", "edit", dict(source_artifact_id=base)),
@@ -79,4 +88,9 @@ async def exercise(cfg, work, sc, fixture_for):
             assert (await invoke("generate", "refs", reference_artifact_ids=[base, ref]))["isError"]
             assert (await invoke("edit", "edit", source_artifact_id=ref))["isError"]
             assert len(calls) == count and calls.count("GET") == (0 if cfg["restart"] else 5)
+            if cfg["restart"]:
+                replay = False
+                fresh = await invoke("edit", "source-only", source_artifact_id=base)
+                assert not fresh.get("isError") and fresh["structuredContent"]["status"] == "queued"
+                assert calls.count("GET") == 1
             assert all(c.kwargs["require_write"] for c in auth.call_args_list)
