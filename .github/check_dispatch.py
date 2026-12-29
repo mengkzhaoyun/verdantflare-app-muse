@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import os
 import sys
+import subprocess
 
 sys.path.insert(0, "/opt")
 from playwright.sync_api import Page
@@ -13,7 +14,7 @@ from muse_composer import ComposerStopped, Trace
 from muse_desktop import Controller, HOME, Viewer
 from muse_dispatch import dispatch_task
 from muse_response import observe_submission
-from muse_original import read_viewer
+from muse_original import measure_original, read_viewer
 
 
 # No connection to Muse. The synthetic owner is visible only if Chromium opens
@@ -130,6 +131,20 @@ def check(root):
         assert not events and sends == ["image", "video"]
 
 
+def check_decoders(root):
+    from PIL import Image
+    image = root / "sample.webp"
+    Image.new("RGB", (32, 16)).save(image, "WEBP")
+    assert measure_original(image.read_bytes(), "image/webp", 32, 16)["aspect_ratio"] == "2:1"
+    movie = root / "sample.mp4"
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                    "color=size=32x16:rate=2:duration=1", "-an", "-c:v", "libx264",
+                    "-threads", "1", str(movie)], timeout=20, check=True)
+    info = measure_original(movie.read_bytes(), "video/mp4", 32, 16)
+    assert (info["frames"], info["duration_ms"], info["audio_tracks"]) == (2, 1000, [])
+
+
 os.environ["HOME"] = "/tmp"
 with TemporaryDirectory() as temp:
+    check_decoders(Path(temp))
     check(Path(temp))

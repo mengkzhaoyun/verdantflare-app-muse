@@ -5,6 +5,8 @@ from hashlib import sha256
 import re
 
 from muse_composer import ComposerStopped, Trace
+from muse_image import inspect_image
+from muse_video import inspect_video
 
 
 @dataclass(frozen=True)
@@ -15,6 +17,28 @@ class ViewerOriginal:
     height: int
     digest: str
     content: bytes
+    measurements: dict
+
+
+def measure_original(content, mime, width, height):
+    """Confirm the whole file independently of the browser's initial frame."""
+    try:
+        if mime == "video/mp4":
+            info = inspect_video(content)
+            swap = info["rotation"] in (90, 270)
+        elif mime == "image/webp":
+            info = inspect_image(content, mime)
+            swap = info["orientation"] >= 5
+        else:
+            raise ValueError
+    except ValueError as error:
+        if str(error) in ("image_decoder_unavailable", "video_probe_unavailable"):
+            raise ComposerStopped("original_decoder_unavailable") from None
+        raise ComposerStopped("original_decode_failed") from None
+    dimensions = info["width"], info["height"]
+    if (dimensions[::-1] if swap else dimensions) != (width, height):
+        raise ComposerStopped("original_dimensions_changed")
+    return info
 
 
 # The blob URL never crosses the page boundary. Keep the same decoded element
@@ -105,9 +129,14 @@ def read_viewer(page, media, trace, *, current, identify, expected_digest=None):
         if sha256(data).hexdigest() != digest or identify(element) != trace:
             raise ComposerStopped("original_mismatch")
         guard()
-        if handle.evaluate("h=>h.stable()") is not True:
+        content = bytes(data)
+        data.clear()
+        info = measure_original(content, mime, width, height)
+        guard()
+        if identify(element) != trace or handle.evaluate("h=>h.stable()") is not True:
             raise ComposerStopped("original_changed")
-        return ViewerOriginal(trace, mime, width, height, digest, bytes(data))
+        guard()
+        return ViewerOriginal(trace, mime, width, height, digest, content, info)
     except ComposerStopped:
         raise
     except Exception:

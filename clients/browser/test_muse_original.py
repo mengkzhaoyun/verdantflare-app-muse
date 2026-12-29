@@ -7,7 +7,8 @@ import unittest
 
 from playwright.sync_api import sync_playwright
 from muse_composer import ComposerStopped, Trace
-from muse_original import read_viewer
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+from muse_original import measure_original, read_viewer
 
 
 class ViewerTests(unittest.TestCase):
@@ -54,7 +55,30 @@ class ViewerTests(unittest.TestCase):
         self.assertTrue(data == result.content)
         if media == "video":
             self.assertEqual((result.width, result.height), (1280, 720))
+            self.assertEqual(result.measurements["frames"], 120)
+            self.assertEqual(result.measurements["duration_ms"], 5000)
+            self.assertEqual([a["codec"] for a in result.measurements["audio_tracks"]], ["aac"])
+        else:
+            self.assertEqual(result.measurements["aspect_ratio"], "16:9")
         return result.content
+
+    @unittest.skipUnless(os.environ.get("MUSE_LOCAL_FIXTURES"), "private archives")
+    def test_decode_originals(self):
+        root = Path(os.environ["MUSE_LOCAL_FIXTURES"])
+        silent = (root / "V4-iceland.mp4").read_bytes()
+        info = measure_original(silent, "video/mp4", 1280, 720)
+        self.assertEqual((info["duration_ms"], info["frames"], info["audio_tracks"]), (5000, 120, []))
+        with self.assertRaisesRegex(ComposerStopped, "original_dimensions_changed"):
+            measure_original(silent, "video/mp4", 720, 1280)
+        # Preserve the container and first frame, damage later encoded packets.
+        damaged = bytearray(silent)
+        start = damaged.index(b"mdat") + 4
+        offset = start + (len(silent)-start)//2
+        damaged[offset:offset+65536] = bytes(65536)
+        with self.assertRaisesRegex(ComposerStopped, "original_decode_failed"):
+            measure_original(bytes(damaged), "video/mp4", 1280, 720)
+        with self.assertRaisesRegex(ComposerStopped, "original_decode_failed"):
+            measure_original((root / "I5-iceland.webp").read_bytes()[:-1], "image/webp", 2048, 1152)
 
     @unittest.skipUnless(os.environ.get("MUSE_LOCAL_FIXTURES"), "private archives")
     def test_reject_changes(self):

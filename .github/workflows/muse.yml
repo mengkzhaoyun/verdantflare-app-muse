@@ -80,6 +80,7 @@ jobs:
           mkdir -p "$context/rootfs/data"
           (cd "$RUNNER_TEMP/$NAME" && go build -mod=readonly -trimpath -buildvcs=false -o "$context/muse" ./cmd/muse)
           cp "$RUNNER_TEMP/$NAME/clients/browser/"{requirements.txt,muse_desktop.py,muse_dispatch.py,muse_worker.py,muse_response.py,muse_composer.py,muse_original.py} "$context/"
+          cp "$RUNNER_TEMP/$NAME/clients/python/"{muse_image.py,muse_video.py} "$context/"
           cp .github/brand_desktop.py "$RUNNER_TEMP/$NAME/internal/workbench/index.html" "$context/"
           docker build --platform linux/amd64 --file .github/managed.Dockerfile \
             --label "org.opencontainers.image.version=$version" \
