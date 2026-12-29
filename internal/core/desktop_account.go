@@ -4,6 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"net/url"
+	"path/filepath"
+	"strings"
 )
 
 // desktopAccount derives the same opaque key for image and video. Only the
@@ -40,18 +43,42 @@ func (s *Store) BindDesktopAccount(ctx context.Context, sc Scope, proof string) 
 
 // CheckDesktopAccount never creates a missing binding on a status poll.
 func (s *Store) CheckDesktopAccount(ctx context.Context, sc Scope, proof string) error {
+	_, err := s.BoundDesktopAccount(ctx, sc, proof)
+	return err
+}
+
+// OpenBindingReader never creates a ledger or runs schema migrations.
+func OpenBindingReader(path string) (*Store, error) {
+	if !filepath.IsAbs(path) {
+		return nil, ErrInvalid
+	}
+	p := filepath.ToSlash(path)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	u := url.URL{Scheme: "file", Path: p, RawQuery: "mode=ro&_pragma=busy_timeout(2000)"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil, err
+	}
+	return &Store{db}, nil
+}
+
+// BoundDesktopAccount returns only an existing owner derived from the verified
+// session. Never resolve an installation by organization alone.
+func (s *Store) BoundDesktopAccount(ctx context.Context, sc Scope, proof string) (string, error) {
 	account, err := desktopAccount(sc, proof)
 	if err != nil {
-		return err
+		return "", err
 	}
 	var match bool
 	if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM accounts WHERE org=? AND account=?)", sc.Org, account).Scan(&match); err != nil {
-		return err
+		return "", err
 	}
 	if !match {
-		return ErrAccess
+		return "", ErrAccess
 	}
-	return nil
+	return account, nil
 }
 
 // VerifyDesktopOwner links the installation queue to the already bound owner.

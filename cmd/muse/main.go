@@ -21,6 +21,12 @@ func main() {
 	sc := core.Scope{Org: os.Getenv("MUSE_ORG"), Project: os.Getenv("MUSE_PROJECT"), User: os.Getenv("MUSE_USER")}
 	secret := os.Getenv("MUSE_LOCAL_SECRET")
 	mode := os.Getenv("MUSE_MODE")
+	if mode == "managed" && len(os.Args) == 2 && os.Args[1] == "installation-account" {
+		if err := handoffAccount(ctx, sc, os.NewFile(3, "installation-pipe")); err != nil {
+			log.Fatal("installation account unavailable")
+		}
+		return
+	}
 	if len(os.Args) > 1 {
 		if mode != "managed" || len(os.Args) != 4 || os.Args[1] != "media-grant" {
 			log.Fatal("invalid managed command")

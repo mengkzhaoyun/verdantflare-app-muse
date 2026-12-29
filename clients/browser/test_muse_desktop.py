@@ -10,6 +10,13 @@ from muse_desktop import Controller
 
 
 class WorkerTests(unittest.TestCase):
+    def test_desktop_environment(self):
+        from muse_desktop import prepare_desktop_environment
+        with patch.dict(os.environ, {"MUSE_ACCOUNT": "anonymous", "MUSE_USER": "owner",
+                                     "MUSE_IMAGE_INPUT_TOKEN": "private", "PATH": "/bin"}, clear=True):
+            prepare_desktop_environment()
+            self.assertEqual(dict(os.environ), {"HOME": "/tmp", "DISPLAY": ":1", "PATH": "/bin"})
+
     @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "requires Unix sockets")
     def test_private_workers(self):
         from muse_desktop import private_workers

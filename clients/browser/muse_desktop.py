@@ -508,6 +508,15 @@ def private_workers(owner, collect, *, submit=None):
         yield
 
 
+def prepare_desktop_environment():
+    # The controller already captured its private readers. Do not let Xvnc,
+    # Playwright or Chromium inherit installation identity or service secrets.
+    for key in tuple(os.environ):
+        if key.startswith("MUSE_"):
+            del os.environ[key]
+    os.environ.update(HOME="/tmp", DISPLAY=":1")
+
+
 if __name__ == "__main__":
     import sys
     # The image starts this file with -I. Import only the image-owned modules.
@@ -518,7 +527,7 @@ if __name__ == "__main__":
     # No live response adapter yet. Configuration alone must never enable clicks.
     submit = installed_submission()
     os.umask(0o077)
-    os.environ.update(HOME="/tmp", DISPLAY=":1")
+    prepare_desktop_environment()
     CONTROL.unlink(missing_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: exit(0))
     with socketserver.UnixStreamServer(str(CONTROL), Request) as server:

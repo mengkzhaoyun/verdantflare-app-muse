@@ -2,7 +2,6 @@ package workbench
 
 import (
 	"bytes"
-	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -52,17 +51,36 @@ func TestBoundMediaAdministration(t *testing.T) {
 	if manageMediaGrant(ctx, db, sc, key, core.Image, "enable", socket) == nil {
 		t.Fatal("unconfirmed")
 	}
-	call("confirm", "verified")
-	if manageMediaGrant(ctx, db, sc, key, core.Image, "enable", socket) == nil {
-		t.Fatal("wrong installation account")
-	}
-	reader, err := sql.Open("sqlite", path)
+	reader, err := core.OpenBindingReader(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer reader.Close()
-	if err := reader.QueryRow("SELECT account FROM accounts WHERE org=?", sc.Org).Scan(&key); err != nil {
-		t.Fatal(err)
+	resolve := func(configured string) (string, error) {
+		return verifiedInstallationAccount(ctx, reader, sc, configured, socket)
+	}
+	if got, err := resolve(""); err == nil || got != "" {
+		t.Fatal("candidate exported")
+	}
+	call("confirm", "verified")
+	if manageMediaGrant(ctx, db, sc, key, core.Image, "enable", socket) == nil {
+		t.Fatal("wrong installation account")
+	}
+	if got, err := resolve(key); err == nil || got != "" {
+		t.Fatal("installation conflict")
+	}
+	key, err = resolve("")
+	if err != nil || len(key) != 69 || !strings.HasPrefix(key, "muse_") {
+		t.Fatal("initial installation")
+	}
+	if got, err := resolve(key); err != nil || got != key {
+		t.Fatal("installation changed")
+	}
+	if reader.SetBoundGrant(ctx, sc, key, core.Image, true) == nil {
+		t.Fatal("writable installation reader")
+	}
+	if manageMediaGrant(ctx, db, sc, "", core.Image, "enable", socket) == nil {
+		t.Fatal("implicit installation")
 	}
 	grant := func(m core.Media, action string) error { return manageMediaGrant(ctx, db, sc, key, m, action, socket) }
 	epoch := func(m core.Media) int64 {
@@ -86,6 +104,9 @@ func TestBoundMediaAdministration(t *testing.T) {
 		t.Fatal(err)
 	}
 	call("close", "idle")
+	if got, err := resolve(key); err == nil || got != "" {
+		t.Fatal("idle owner exported")
+	}
 	if manageMediaGrant(ctx, db, sc, key, core.Image, "revoke", "") != nil || epoch(core.Image) != 0 || epoch(core.Video) != 1 {
 		t.Fatal("offline revoke")
 	}
