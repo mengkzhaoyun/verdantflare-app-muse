@@ -21,12 +21,15 @@ type RecoveryConfig struct {
 }
 
 type recoverySession struct {
+	execution    http.Handler
+	dispatch     func(context.Context) error
 	verification string
 	recover      func(context.Context, string) error
 	requests     map[string]bool
 }
 
 type desktopRecovery struct {
+	attach  func(context.Context, *recoverySession, string) error
 	account string
 	lookup  func(context.Context, channel.Principal, string) (channel.ProjectTask, error)
 	session atomic.Pointer[recoverySession]
@@ -60,7 +63,11 @@ func (d *desktopRecovery) verified(ctx context.Context, db *core.Store, sc core.
 		d.session.Store(nil)
 		return
 	}
-	d.session.Store(&recoverySession{verification: id, recover: q.Recover, requests: make(map[string]bool)})
+	s := &recoverySession{verification: id, recover: q.Recover, requests: make(map[string]bool)}
+	if d.attach != nil && d.attach(ctx, s, proof) != nil {
+		s.execution, s.dispatch = nil, nil
+	}
+	d.session.Store(s)
 }
 
 func (s *recoverySession) claim(request string) bool {
@@ -91,33 +98,51 @@ func (d *desktopRecovery) handler(client *http.Client, scope string) http.Handle
 			return
 		}
 		defer d.busy.Unlock()
-		req, err := http.NewRequestWithContext(r.Context(), "POST", "http://controller/status", bytes.NewReader(payload))
-		if err != nil {
-			w.WriteHeader(http.StatusServiceUnavailable)
+		revision, status := idleRevision(r.Context(), client, payload, s.verification)
+		if status != http.StatusOK {
+			w.WriteHeader(status)
 			return
 		}
-		res, err := client.Do(req)
-		if err != nil {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		defer res.Body.Close()
-		var current struct {
-			desktopState
-			VerificationID string `json:"verification_id"`
-		}
-		raw, err := io.ReadAll(io.LimitReader(res.Body, 2049))
-		if err != nil || len(raw) > 2048 || res.StatusCode != 200 || json.Unmarshal(raw, &current) != nil ||
-			current.Open || current.Session != "" || current.State != "idle" || current.Checked <= 0 || !current.Proxy ||
-			current.Revision != args[1] || current.VerificationID != s.verification || d.session.Load() != s || !s.claim(request) {
+		if revision != args[1] || d.session.Load() != s || !s.claim(request) {
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
-		if err = s.recover(r.Context(), args[0]); err != nil {
+		if err := s.recover(r.Context(), args[0]); err != nil {
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
 		// Status and original availability are read through existing order APIs.
 		w.WriteHeader(http.StatusNoContent)
 	})
+}
+
+// Both recovery and new orders must consult the controller after takeover.
+// An omitted open field is not evidence that the viewer has closed.
+func idleRevision(ctx context.Context, client *http.Client, payload []byte, verification string) (string, int) {
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://controller/status", bytes.NewReader(payload))
+	if err != nil {
+		return "", http.StatusServiceUnavailable
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return "", http.StatusServiceUnavailable
+	}
+	defer res.Body.Close()
+	var current struct {
+		Open           *bool  `json:"open"`
+		Session        string `json:"session_id"`
+		Revision       string `json:"revision"`
+		State          string `json:"state"`
+		Proxy          bool   `json:"proxy"`
+		Checked        int64  `json:"checked_at"`
+		VerificationID string `json:"verification_id"`
+	}
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 2049))
+	if err != nil || len(raw) > 2048 || res.StatusCode != 200 || json.Unmarshal(raw, &current) != nil ||
+		current.Open == nil || *current.Open || current.Session != "" || current.State != "idle" ||
+		current.Checked <= 0 || !current.Proxy || !sessionID.MatchString(current.Revision) ||
+		current.VerificationID != verification || !sessionID.MatchString(verification) {
+		return "", http.StatusConflict
+	}
+	return current.Revision, http.StatusOK
 }

@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"path/filepath"
 	"regexp"
 	"time"
 
+	"github.com/verdantflarehub/verdantflare-app-muse/internal/channel"
 	"github.com/verdantflarehub/verdantflare-app-muse/internal/core"
 )
 
@@ -62,4 +64,100 @@ func (s desktopSender) open(ctx context.Context, r core.Request) (io.ReadWriteCl
 		return nil, nil, nil, err
 	}
 	return conn, nil, nil, nil
+}
+
+// SubmissionConfig is supplied by the installation. Registration and Allowed
+// must be live policy checks, never flags from the MCP request or desktop UI.
+type SubmissionConfig struct {
+	RecoveryConfig
+	Frame        channel.TextReaderBinding
+	Registration func(channel.Principal) channel.DesktopRegistration
+	Allowed      func(channel.Principal, string, string) bool
+}
+
+// ManagedWithSubmission returns a private single-step worker, not an HTTP
+// action. Login, creation, startup and recovery never invoke the worker.
+func ManagedWithSubmission(db *core.Store, sc core.Scope, c Credentials, ib, vb string, cfg SubmissionConfig) (http.Handler, http.Handler, func(context.Context) error, error) {
+	return managedSubmission(db, sc, c, ib, vb, cfg, desktopSocket())
+}
+
+func managedSubmission(db *core.Store, sc core.Scope, c Credentials, ib, vb string, cfg SubmissionConfig, socket string) (http.Handler, http.Handler, func(context.Context) error, error) {
+	if !filepath.IsAbs(socket) || cfg.Registration == nil || cfg.Allowed == nil {
+		return nil, nil, nil, core.ErrInvalid
+	}
+	history, err := channel.NewTextLookup(sc, cfg.Account, cfg.Readers)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	lookup, err := channel.NewSubmissionLookup(sc, cfg.Account, cfg.Readers)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	reserved := map[string]bool{c.Management: true, c.Image: true, c.Video: true, ib: true, vb: true}
+	for _, b := range cfg.Readers {
+		if reserved[b.Token] {
+			return nil, nil, nil, core.ErrInvalid
+		}
+		reserved[b.Token] = true
+	}
+	host := channel.DesktopHost{Account: cfg.Account, Registration: cfg.Registration, Lookup: lookup}
+	if cfg.Frame != (channel.TextReaderBinding{}) {
+		if _, ok := cfg.Readers[core.Video]; !ok || reserved[cfg.Frame.Token] {
+			return nil, nil, nil, core.ErrInvalid
+		}
+		host.Frame, err = channel.NewImageSourceLookup(sc, cfg.Account, cfg.Frame)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	d := &desktopRecovery{account: cfg.Account, lookup: history}
+	client, scope := desktopClient(sc, socket)
+	payload, _ := json.Marshal(map[string]string{"scope": scope})
+	d.attach = func(ctx context.Context, s *recoverySession, proof string) error {
+		h := host
+		h.Allowed = func(p channel.Principal, model, op string) bool {
+			return d.session.Load() == s && cfg.Allowed(p, model, op)
+		}
+		h.Open = func(ctx context.Context, r core.Request) (io.ReadWriteCloser, []byte, []core.ReferenceData, error) {
+			revision, status := idleRevision(ctx, client, payload, s.verification)
+			if status != http.StatusOK || d.session.Load() != s {
+				return nil, nil, nil, core.ErrAccess
+			}
+			sender := desktopSender{controller: socket, scope: sc, account: cfg.Account, verification: s.verification, revision: revision}
+			return sender.open(ctx, r)
+		}
+		q, e := channel.NewDesktopQueue(ctx, db, sc, proof, h)
+		if e != nil {
+			return e
+		}
+		api, e := executionRoutes(db, sc, c, ib, vb, q)
+		if e != nil {
+			return e
+		}
+		s.execution, s.dispatch = api, q.DispatchNext
+		return nil
+	}
+	ui, closed, err := managedHandlers(db, sc, c, ib, vb, nil, socket, d)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s := d.session.Load(); s != nil && s.execution != nil {
+			s.execution.ServeHTTP(w, r)
+			return
+		}
+		closed.ServeHTTP(w, r)
+	})
+	step := func(ctx context.Context) error {
+		if !d.busy.TryLock() {
+			return core.ErrBusy
+		}
+		defer d.busy.Unlock()
+		s := d.session.Load()
+		if s == nil || s.dispatch == nil {
+			return core.ErrAccess
+		}
+		return s.dispatch(ctx)
+	}
+	return ui, api, step, nil
 }

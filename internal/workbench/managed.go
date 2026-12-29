@@ -73,10 +73,18 @@ func managedHandlers(db *core.Store, sc core.Scope, c Credentials, imageBudget, 
 		}
 		ui.ServeHTTP(w, r)
 	})
+	execution, err = executionRoutes(db, sc, c, imageBudget, videoBudget, queue)
+	if err != nil {
+		return nil, nil, err
+	}
+	return management, execution, nil
+}
+
+func executionRoutes(db *core.Store, sc core.Scope, c Credentials, imageBudget, videoBudget string, queue *channel.DesktopQueue) (http.Handler, error) {
 	handler := domainHandler(db, sc, c, imageBudget, videoBudget)
 	if queue != nil {
 		if err := queue.Attach(&handler, sc); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
 	orders := handler.Routes()
@@ -110,7 +118,7 @@ func managedHandlers(db *core.Store, sc core.Scope, c Credentials, imageBudget, 
 		})
 	})
 	mux.Handle("/", orders)
-	return management, mux, nil
+	return mux, nil
 }
 
 func (c Credentials) matches(sc core.Scope, r *http.Request) bool {

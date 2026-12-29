@@ -52,12 +52,7 @@ func desktopControllerRoutes(mux *http.ServeMux, sc core.Scope, socket string, d
 	if socket == "" {
 		return
 	}
-	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
-	}}
-	client := &http.Client{Transport: transport, Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	identity, _ := json.Marshal([]string{sc.Org, sc.User, sc.Project})
-	scope := fmt.Sprintf("%x", sha256.Sum256(identity))
+	client, scope := desktopClient(sc, socket)
 	if recovery != nil {
 		mux.Handle("POST /internal/muse/recover-text", recovery.handler(client, scope))
 	}
@@ -95,6 +90,14 @@ func desktopControllerRoutes(mux *http.ServeMux, sc core.Scope, socket string, d
 					fail(400, "INVALID_REQUEST")
 					return
 				}
+			}
+			if recovery != nil && recovery.attach != nil && (act == "check" || act == "confirm") {
+				if !recovery.busy.TryLock() {
+					fail(409, "DESKTOP_CHANGED")
+					return
+				}
+				defer recovery.busy.Unlock()
+				recovery.session.Store(nil)
 			}
 			data, _ := json.Marshal(map[string]string{"scope": scope, "revision": q.Revision, "session_id": q.Session})
 			req, err := http.NewRequestWithContext(r.Context(), "POST", "http://controller/"+act, bytes.NewReader(data))
@@ -181,4 +184,14 @@ func desktopControllerRoutes(mux *http.ServeMux, sc core.Scope, socket string, d
 			json.NewEncoder(w).Encode(st)
 		})
 	}
+}
+
+func desktopClient(sc core.Scope, socket string) (*http.Client, string) {
+	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	}}
+	client := &http.Client{Transport: transport, Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	identity, _ := json.Marshal([]string{sc.Org, sc.User, sc.Project})
+	scope := fmt.Sprintf("%x", sha256.Sum256(identity))
+	return client, scope
 }

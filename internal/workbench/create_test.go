@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -134,39 +135,24 @@ func testManagedCreate(t *testing.T, withFrame bool) {
 			check(t, err)
 			model := "muse-" + string(media) + "-2"
 			op := string(media) + ".generate"
-			host := channel.DesktopHost{Account: account, Registration: func(channel.Principal) channel.DesktopRegistration {
+			bindings[media] = channel.TextReaderBinding{Origin: origin, Token: readToken}
+			cfg := SubmissionConfig{RecoveryConfig: RecoveryConfig{Account: account, Readers: bindings}, Registration: func(channel.Principal) channel.DesktopRegistration {
 				return channel.DesktopRegistration{Channel: "muse", LeaseValid: true, Capabilities: []channel.DesktopDeclaration{{ID: "test." + string(media), Media: media, Model: model, Operation: op, State: "enabled"}}}
 			}, Allowed: func(p channel.Principal, m, o string) bool {
 				return p.Scope == sc && p.Media == media && m == model && o == op
 			},
-				Lookup: lookup, Open: func(context.Context, core.Request) (io.ReadWriteCloser, []byte, []core.ReferenceData, error) {
-					t.Error("creation launched a browser")
-					return nil, nil, nil, core.ErrAccess
-				}}
-			var readerConfig []byte
-			var process *exec.Cmd
-			if withFrame {
-				host.Frame, err = channel.NewImageSourceLookup(sc, account, channel.TextReaderBinding{Origin: frameOrigin, Token: frameToken})
-				check(t, err)
-				host.Open = func(ctx context.Context, r core.Request) (io.ReadWriteCloser, []byte, []core.ReferenceData, error) {
-					if process != nil || r.Source == nil || *r.Source != parent {
-						return nil, nil, nil, core.ErrConflict
-					}
-					process = exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "../core/testdata/composer.py", "video", "stored", work, r.DomainTask, "recover")
-					process.Env = append(os.Environ(), "TEST_INPUT_READER="+string(readerConfig), "TEST_FRAME_CREATE=1", "MUSE_LOCAL_FIXTURES=")
-					return openTestSender(t, ctx, sc, account, r, process), nil, nil, nil
-				}
-				defer func() {
-					if process != nil && process.Process != nil && process.ProcessState == nil {
-						cancel()
-						process.Wait()
-					}
-				}()
 			}
-			q, err := channel.NewDesktopQueue(ctx, db, sc, proof, host)
+			if withFrame {
+				cfg.Frame = channel.TextReaderBinding{Origin: frameOrigin, Token: frameToken}
+			}
+			socket, state, verify := testController(t, sc, c, proof)
+			ui, api, step, err := managedSubmission(db, sc, c, key(), key(), cfg, socket)
 			check(t, err)
-			_, api, err := ManagedWithDesktop(db, sc, c, key(), key(), q)
-			check(t, err)
+			if step(ctx) != core.ErrAccess {
+				t.Fatal("worker active before check")
+			}
+			verify(ui)
+			var readerConfig []byte
 			var posts atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodPost {
@@ -248,15 +234,38 @@ func testManagedCreate(t *testing.T, withFrame bool) {
 				readerConfig, err = json.Marshal(map[string]string{"origin": inputURL, "token": inputToken})
 				check(t, err)
 				denyAt.Store(projectCalls.Load() + 3)
-				if q.DispatchNext(ctx) != core.ErrAccess || process != nil {
+				if step(ctx) != core.ErrAccess {
 					t.Fatal("revoked frame dispatched")
 				}
 				denyAt.Store(0)
-				check(t, q.DispatchNext(ctx))
-				check(t, process.Wait())
+				for _, bad := range []string{"busy", "stale", "offline", "missing"} {
+					state.Store(bad)
+					if step(ctx) != core.ErrAccess {
+						t.Fatal("invalid controller state", bad)
+					}
+				}
+				state.Store("idle")
+				listener, e := net.Listen("unix", filepath.Join(filepath.Dir(socket), "submit.sock"))
+				check(t, e)
+				defer listener.Close()
+				check(t, listener.(*net.UnixListener).SetDeadline(time.Now().Add(30*time.Second)))
+				done := make(chan error, 1)
+				go func() { done <- step(ctx) }()
+				conn, e := listener.Accept()
+				check(t, e)
+				defer conn.Close()
+				check(t, conn.SetDeadline(time.Now().Add(time.Minute)))
+				process := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "../core/testdata/composer.py", "video", "stored", work, first, "recover")
+				process.Env = append(os.Environ(), "TEST_INPUT_READER="+string(readerConfig), "TEST_FRAME_CREATE=1", "MUSE_LOCAL_FIXTURES=")
+				process.Stdin, process.Stdout, process.Stderr = conn, conn, os.Stderr
+				process.WaitDelay = 3 * time.Second
+				e = process.Run()
+				conn.Close()
+				check(t, <-done)
+				check(t, e)
 				call, e := db.ByKey(ctx, sc, task.Intent.Key)
 				check(t, e)
-				if call.State != core.Running || call.Job == "" || q.DispatchNext(ctx) != core.ErrBusy || posts.Load() != 1 {
+				if call.State != core.Running || call.Job == "" || step(ctx) != core.ErrBusy || posts.Load() != 1 {
 					t.Fatal("frame receipt or duplicate submission")
 				}
 				return
