@@ -283,6 +283,32 @@ class ViewerTests(unittest.TestCase):
                                        current=lambda thread: thread == "thread"), data
 
     @unittest.skipUnless(os.environ.get("MUSE_LOCAL_FIXTURES"), "private archives")
+    def test_image_report_must_match_staged_call_and_publication(self):
+        from muse_response import _TOOL_DETAIL
+        from muse_worker import _OPEN_ORIGINAL
+        trace, identify, _ = self.mounted("image")
+        self.queued_viewer("image")
+        link = mounted_activity(self.page, "image", trace, self.prompt, current=lambda _: True)
+        query = dict(media="image", goal=link["goal"], execution=trace.execution,
+                     job=trace.job, path=identify.detail["path"])
+        self.assertFalse(self.page.evaluate(_OPEN_ORIGINAL, ["detail", dict(link, call="other")]))
+        self.assertTrue(self.page.evaluate(_OPEN_ORIGINAL, ["detail", link]))
+        self.assertEqual(self.page.evaluate("opens"), ["detail"])
+        self.assertIs(self.page.evaluate(_TOOL_DETAIL, query), True)
+        for key in ("goal", "execution", "job", "path"):
+            self.assertIsNone(self.page.evaluate(_TOOL_DETAIL, dict(query, **{key: "other"})))
+        for field, value in (("subjectId", "other"), ("agentId", "other"), ("id", "other"),
+                             ("status", "RUNNING"), ("actionIndex", 2), ("report", "empty"),
+                             ("report", query["path"] + "?x"), ("report", "extra/" + query["path"]),
+                             ("report", query["path"] + " second.webp"),
+                             ("report", "workspace/imagine_media/other.webp")):
+            old = self.page.evaluate("k=>imageReport[k]", field)
+            self.page.evaluate("([k,v])=>imageReport[k]=v", [field, value])
+            self.assertIsNone(self.page.evaluate(_TOOL_DETAIL, query), field)
+            self.page.evaluate("([k,v])=>imageReport[k]=v", [field, old])
+        self.assertIs(self.page.evaluate(_TOOL_DETAIL, query), True)
+
+    @unittest.skipUnless(os.environ.get("MUSE_LOCAL_FIXTURES"), "private archives")
     def test_image_to_video_reference(self):
         trace, _, data = self.mounted("image")
         video = Trace("thread", "00000000-0000-4000-8000-000000000007",
@@ -353,6 +379,20 @@ class ViewerTests(unittest.TestCase):
           const show = () => { dialog.hidden=false; dialog.setAttribute('role','dialog'); };
           const display = () => { window.opens.push(media); show(); el.hidden=false; };
           if (media==='image') {
+            const activity = document.querySelector('body > button');
+            activity.type='button';
+            activity.innerText='Activity';
+            const step = activity.__reactFiberTest.memoizedProps.action.details.goal_actions[0];
+            window.imageReport = {id:step.id,actionIndex:1,kind:step.kind,agentId:step.agent_id,
+              subjectId:step.subject_id,status:'SUCCESS',report:'Saved: workspace/imagine_media/source.webp'};
+            activity.onclick=()=>{
+              const detail=document.body.appendChild(document.createElement('div'));
+              detail.setAttribute('role','dialog');
+              for(const item of [imageReport,structuredClone(imageReport)])
+                detail.appendChild(document.createElement('button')).__reactFiberTest =
+                  {memoizedProps:{goalActions:[item]}};
+              window.opens.push('detail');
+            };
             const group = dialog.appendChild(document.createElement('div'));
             group.setAttribute('role','group');
             group.setAttribute('data-media-edit-backdrop','');

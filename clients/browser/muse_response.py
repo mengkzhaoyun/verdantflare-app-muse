@@ -262,10 +262,12 @@ def mounted_activity(page, media, trace, text, *, current, require_reply=False):
         return None
 
 
-_VIDEO_DETAIL = r"""pin => {
+_TOOL_DETAIL = r"""pin => {
+  const image = pin.media==='image';
+  const call = image ? pin.job : pin.delegate;
   if (location.origin!=='https://muse.ai' ||
-      !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(pin.job) ||
-      !/^call_[a-f0-9]{32}$/.test(pin.delegate)) return null;
+      (!image && !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(pin.job)) ||
+      !/^call_[a-f0-9]{32}$/.test(call)) return null;
   const dialogs = document.querySelectorAll('[role=dialog]');
   if (dialogs.length!==1) return null;
   const rows = new Set(), groups = new Set();
@@ -283,9 +285,9 @@ _VIDEO_DETAIL = r"""pin => {
   if (row.type!=='goal' || row.status!=='success' || d?.goal?.id!==pin.goal ||
       d.finish_status?.status!=='success' || d.goal_actions_has_more!==false ||
       d.goal_actions_refresh_required || d.goal_actions_removed?.length ||
-      !Array.isArray(steps) || steps.length<4 || steps.length!==d.goal_action_count ||
+      !Array.isArray(steps) || steps.length<(image?1:4) || steps.length!==d.goal_action_count ||
       new Set(steps.map(s=>s.id)).size!==steps.length ||
-      steps[0].id!=='ga-root-subagent-dispatch-'+pin.execution+'-'+pin.delegate ||
+      steps[0].id!==(image?'ga-root-tool-':'ga-root-subagent-dispatch-')+pin.execution+'-'+call ||
       steps[0].agent_id!==d.activity_thread_agent_id) return null;
   const one = list => list.length===1 ? list[0] : null;
   let result = null;
@@ -297,7 +299,16 @@ _VIDEO_DETAIL = r"""pin => {
           r.actionIndex!==s.action_index || r.agentId!==s.agent_id || r.kind!==s.kind ||
           r.subjectId!==s.subject_id || r.status!==s.status) return null;
     }
-    const root = one(reports.filter(r=>r.subjectId===pin.delegate));
+    const root = one(reports.filter(r=>r.subjectId===call));
+    if (image) {
+      if (!root || root.kind!=='tool_call' || root.actionIndex!==1 || root.status!=='SUCCESS' ||
+          typeof root.report!=='string') return null;
+      const paths = root.report.match(/(?<![\w./-])workspace\/imagine_media\/[A-Za-z0-9_-]+\.webp(?![\w./?#%-])/g);
+      if (paths?.length!==1 || paths[0]!==pin.path ||
+          root.report.match(/\.webp/gi)?.length!==1) return null;
+      result = true;
+      continue;
+    }
     if (!root || root.kind!=='tool_call' || root.actionIndex!==1 || root.status!=='SUCCESS' ||
         typeof root.report!=='string' || (root.report.match(/\bvideo_id\b/g)||[]).length!==1 ||
         root.report.match(/\bvideo_id\s+([a-f0-9-]+)\b/)?.[1]!==pin.job) return null;
@@ -338,10 +349,10 @@ def video_detail(page, trace, text, *, current):
             return None
         pin = dict(goal=link["goal"], delegate=link["delegate"],
                    execution=trace.execution, job=trace.job)
-        found = page.evaluate(_VIDEO_DETAIL, pin)
+        found = page.evaluate(_TOOL_DETAIL, pin)
         if (not found or page.url != url
                 or mounted_activity(page, "video", trace, text, current=current) != link
-                or page.evaluate(_VIDEO_DETAIL, pin) != found
+                or page.evaluate(_TOOL_DETAIL, pin) != found
                 or current(trace.thread) is not True or page.url != url):
             return None
         return found

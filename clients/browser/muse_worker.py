@@ -122,7 +122,7 @@ _OPEN_ORIGINAL = r"""([kind,record])=>{
       if(n.memoizedProps) chain.push(n.memoizedProps);
     if (kind==='detail') return chain.some(({action:a})=>a?.type==='goal' &&
       a.status==='success' && a.message_id===record.goal && a.details?.goal?.id===record.goal &&
-      a.details?.goal_actions?.[0]?.subject_id===record.delegate);
+      a.details?.goal_actions?.[0]?.subject_id===(record.delegate ?? record.call));
     const label=el.getAttribute('aria-label')||'';
     if (kind==='image') return /^(打开生成的图片|Open generated image)/i.test(label) &&
       el.closest('[data-message-id]')?.dataset.messageId===record.message &&
@@ -164,7 +164,7 @@ def _collect_original(owner, scope, media, trace, text, check_account, in_thread
     from time import monotonic
     from muse_composer import Trace
     from muse_original import image_identifier, video_identifier, verified_viewer, transfer_original, viewer_target
-    from muse_response import mounted_activity
+    from muse_response import _TOOL_DETAIL, mounted_activity
 
     if (not isinstance(trace, Trace) or not trace.matches(media) or not callable(in_thread)
             or not callable(check_account) or not (callable(text) or isinstance(text, str) and text.strip())):
@@ -233,6 +233,17 @@ def _collect_original(owner, scope, media, trace, text, check_account, in_thread
             identify = image_identifier(page, trace, text, current=current)
             if identify.detail != pinned:
                 raise ComposerStopped("original_receipt_mismatch")
+            if reconcile is not None:
+                # Only corroborate a previously staged trace. The tool report
+                # cannot establish the job or select a different publication.
+                open_one("detail", link)
+                query = dict(media="image", goal=link["goal"], execution=trace.execution,
+                             job=trace.job, path=pinned["path"])
+                wait_for(lambda: page.evaluate(_TOOL_DETAIL, query) is True)
+                if (image_identifier(page, trace, text, current=current).detail != pinned
+                        or mounted_activity(page, media, trace, text, current=current) != link
+                        or page.evaluate(_TOOL_DETAIL, query) is not True):
+                    raise ComposerStopped("original_receipt_mismatch")
         if reconcile is not None:
             if not guard() or reconcile(proof) is not True:
                 raise ComposerStopped("original_receipt_mismatch")
