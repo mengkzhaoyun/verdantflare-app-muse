@@ -184,20 +184,36 @@ func (q *DesktopQueue) DispatchNext(ctx context.Context) error {
 // Collect is an explicit, read-only browser operation, independent of new
 // admission. It shares the desktop lock with dispatch and never opens a sender.
 func (q *DesktopQueue) Collect(ctx context.Context, media core.Media, taskID, key string, reader core.DesktopReader) error {
-	return q.collect(ctx, media, taskID, key, func(r core.Request) error { return q.store.CollectDesktop(ctx, r, reader) })
+	return q.collect(ctx, media, taskID, key, func(r core.Request, _ ProjectTask) error { return q.store.CollectDesktop(ctx, r, reader) })
 }
 
 // CollectBoundOriginal resolves the domain task before opening the fixed
 // installation socket. It is not exposed as a public request handler.
 func (q *DesktopQueue) CollectBoundOriginal(ctx context.Context, media core.Media, taskID, key, controller string) error {
-	return q.collect(ctx, media, taskID, key, func(r core.Request) error { return q.store.CollectBoundOriginal(ctx, r, controller) })
+	return q.collect(ctx, media, taskID, key, func(r core.Request, original ProjectTask) error {
+		if original.Frame != nil || len(original.References) != 0 {
+			return core.ErrConflict
+		}
+		return q.store.CollectBoundOriginal(ctx, r, controller, func(ctx context.Context) error {
+			current, err := q.host.Lookup(ctx, Principal{Scope: q.scope, Media: media}, taskID)
+			if err != nil {
+				return err
+			}
+			if current.Media != original.Media || current.Scope != original.Scope || current.Intent != original.Intent ||
+				current.Kind != original.Kind || current.Purpose != original.Purpose || current.Artifact != original.Artifact ||
+				current.SHA256 != original.SHA256 || current.Frame != nil || len(current.References) != 0 {
+				return core.ErrConflict
+			}
+			return nil
+		})
+	})
 }
 
 func (q *DesktopQueue) CollectStream(ctx context.Context, media core.Media, taskID, key string, open core.OpenOriginal) error {
-	return q.collect(ctx, media, taskID, key, func(r core.Request) error { return q.store.CollectDesktopStream(ctx, r, open) })
+	return q.collect(ctx, media, taskID, key, func(r core.Request, _ ProjectTask) error { return q.store.CollectDesktopStream(ctx, r, open) })
 }
 
-func (q *DesktopQueue) collect(ctx context.Context, media core.Media, taskID, key string, run func(core.Request) error) error {
+func (q *DesktopQueue) collect(ctx context.Context, media core.Media, taskID, key string, run func(core.Request, ProjectTask) error) error {
 	if !q.busy.TryLock() {
 		return core.ErrBusy
 	}
@@ -225,7 +241,7 @@ func (q *DesktopQueue) collect(ctx context.Context, media core.Media, taskID, ke
 	if task.Intent.Version != 1 || r.Key != key || r.DomainTask != taskID || r.Account != c.Account {
 		return core.ErrConflict
 	}
-	return run(r)
+	return run(r, task)
 }
 
 // TextRecovery only exposes collection. It cannot attach admission routes,
@@ -275,7 +291,7 @@ func NewFrameRecovery(ctx context.Context, store *core.Store, sc core.Scope, acc
 		if intent.Account != account {
 			return core.ErrAccess
 		}
-		return q.collect(ctx, core.Video, intent.DomainTask, intent.Key, func(r core.Request) error {
+		return q.collect(ctx, core.Video, intent.DomainTask, intent.Key, func(r core.Request, _ ProjectTask) error {
 			resolve := FrameResolver(host.Lookup, host.Frame)
 			source, err := resolve(ctx, r)
 			if err != nil {

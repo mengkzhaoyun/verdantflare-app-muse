@@ -292,9 +292,10 @@ def register_video():
     data = (fixtures / "V4-iceland-original.mp4").read_bytes()
     if mode == "register":
         collect_slot(scope, task, account, data)
-        review = journal.compare_first_frame(store, **identity, source=(fixtures / "I5-iceland.webp").read_bytes(),
-                                             video=data, authorize=lambda s,m,t: (s,m,t) == (scope,media,task))
-        print("First frame SSIM", review["ssim"], file=sys.stderr)
+        if "frame" in cfg:
+            review = journal.compare_first_frame(store, **identity, source=(fixtures / "I5-iceland.webp").read_bytes(),
+                                                 video=data, authorize=lambda s,m,t: (s,m,t) == (scope,media,task))
+            print("First frame SSIM", review["ssim"], file=sys.stderr)
         print(json.dumps(store.get(task).artifact_id))
         return
     station = json.loads((Path(work) / "video0.json").read_text())

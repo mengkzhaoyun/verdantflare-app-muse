@@ -42,7 +42,13 @@ func TestDesktopOriginalSocket(t *testing.T) {
 			binding := call.Binding(r.Scope)
 			must(t, db.pinWebsiteReceipt(ctx, binding, r, WebsiteAcceptance{WebsiteIntent: fixture.ready.WebsiteIntent, Job: trace.Job}, trace))
 			must(t, db.RecordReceipt(ctx, binding, trace.Job, ""))
-			path := filepath.Join(t.TempDir(), "o.sock")
+			dir := t.TempDir()
+			path := filepath.Join(dir, "original.sock")
+			controller := filepath.Join(dir, "control.sock")
+			expect(t, db.CollectBoundOriginal(ctx, r, controller, nil), ErrInvalid)
+			collect := func() error {
+				return db.CollectBoundOriginal(ctx, r, controller, func(context.Context) error { return nil })
+			}
 			ln, err := net.Listen("unix", path)
 			must(t, err)
 			defer ln.Close()
@@ -91,7 +97,7 @@ func TestDesktopOriginalSocket(t *testing.T) {
 					}
 					return errors.New("missing rejection")
 				})
-				expect(t, db.collectBoundOriginal(ctx, r, path), ErrConflict)
+				expect(t, collect(), ErrConflict)
 				must(t, <-done)
 			}
 			if os.Getenv("MUSE_BROWSER_TEST") != "1" || os.Getenv("MUSE_LOCAL_FIXTURES") == "" {
@@ -105,7 +111,7 @@ func TestDesktopOriginalSocket(t *testing.T) {
 				cmd.WaitDelay = 3 * time.Second
 				return cmd.Run()
 			})
-			must(t, db.collectBoundOriginal(ctx, r, path))
+			must(t, collect())
 			must(t, <-done)
 			original, err := os.ReadFile(filepath.Join(os.Getenv("MUSE_LOCAL_FIXTURES"), name))
 			must(t, err)
@@ -115,7 +121,7 @@ func TestDesktopOriginalSocket(t *testing.T) {
 				t.Fatal("original changed")
 			}
 			ln.Close()
-			must(t, db.collectBoundOriginal(ctx, r, path))
+			must(t, collect())
 		})
 	}
 }

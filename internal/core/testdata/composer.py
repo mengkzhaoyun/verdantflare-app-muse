@@ -90,6 +90,8 @@ def run(pw, root, media):
         scope_obj = TextScope(org, user, project)
         first = "请生成一张图片。画面比例 16:9。" if media == "image" else "请生成一段视频。画面比例 16:9。时长 5 秒。"
         payload["message"] = first + "\n冰岛湖面，薄雾随风飘动。"
+        if os.getenv("TEST_TEXT_CREATE"):
+            payload["message"] = first + "\nprivate lake"
         if os.getenv("TEST_FRAME_CREATE"):
             payload["message"] = "请以第一张附件图片为首帧生成一段视频。画面比例 16:9。时长 5 秒。\nprivate lake"
         with patch.object(Viewer, "launch", launch):

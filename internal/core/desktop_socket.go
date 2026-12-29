@@ -12,13 +12,12 @@ import (
 
 // CollectBoundOriginal is private to the gateway. Only the already authorized
 // order supplies the job. No URLs, prompts or account credentials are sent.
-func (s *Store) CollectBoundOriginal(ctx context.Context, r Request, controller string) error {
-	// Both sockets belong to the same private installation directory.
-	return s.collectBoundOriginal(ctx, r, filepath.Join(filepath.Dir(controller), "original.sock"))
-}
-
-func (s *Store) collectBoundOriginal(ctx context.Context, r Request, path string) error {
-	return s.CollectDesktopStream(ctx, r, s.openBoundOriginal(r, path))
+func (s *Store) CollectBoundOriginal(ctx context.Context, r Request, controller string, recheck func(context.Context) error) error {
+	if r.Source != nil || r.Import != nil || recheck == nil {
+		return ErrInvalid
+	}
+	open := s.openBoundOriginal(r, filepath.Join(filepath.Dir(controller), "original.sock"))
+	return s.collectDesktopStream(ctx, r, open, recheck)
 }
 
 // CollectBoundFrame checks the domain records again after the last byte and

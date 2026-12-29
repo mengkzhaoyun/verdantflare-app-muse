@@ -163,19 +163,23 @@ func checkRecoveryRoute(t *testing.T, db *core.Store, sc core.Scope, c Credentia
 		}
 		queries = 0
 	}
-	if status := post("manual"); status != 204 || queries != 1 {
+	expected := 1
+	if profile != "" {
+		expected++ // Recheck the task after reading the last byte.
+	}
+	if status := post("manual"); status != 204 || queries != expected {
 		t.Fatalf("recovery status %d, lookups %d", status, queries)
 	}
-	if post("manual") != 409 || queries != 1 {
+	if post("manual") != 409 || queries != expected {
 		t.Fatal("duplicate request")
 	}
-	if post("already-collected") != 204 || queries != 2 {
+	if post("already-collected") != 204 || queries != expected+1 {
 		t.Fatal("completed order lookup")
 	}
 	restarted := &desktopRecovery{account: call.Account, lookup: rec.lookup}
 	management, _, err = managedHandlers(db, sc, c, "", "", nil, socket, restarted)
 	check(t, err)
-	if invoke(management, "GET", "/v1/desktop", c.Management, "refresh", "") != 200 || post("after-restart") != 409 || queries != 2 {
+	if invoke(management, "GET", "/v1/desktop", c.Management, "refresh", "") != 200 || post("after-restart") != 409 || queries != expected+1 {
 		t.Fatal("refresh or restart restored authority")
 	}
 	return int(reads.Load())

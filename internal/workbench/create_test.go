@@ -30,6 +30,12 @@ func TestManagedImageCollection(t *testing.T) {
 	}
 	testManagedCreate(t, core.Image)
 }
+func TestManagedTextVideoCreate(t *testing.T) {
+	if os.Getenv("MUSE_BROWSER_TEST") != "1" || os.Getenv("MUSE_LOCAL_FIXTURES") == "" {
+		t.Skip("offline browser and video required")
+	}
+	testManagedCreate(t, "text-video")
+}
 func TestManagedFrameCreate(t *testing.T) {
 	if os.Getenv("MUSE_BROWSER_TEST") != "1" || os.Getenv("MUSE_LOCAL_FIXTURES") == "" {
 		t.Skip("offline frame and browser required")
@@ -58,6 +64,9 @@ func testManagedCreate(t *testing.T, target core.Media) {
 			collect = media
 		}
 		withFrame := collect == core.Video
+		if target == "text-video" {
+			collect = core.Video
+		}
 		if collect != "" && media != collect {
 			continue
 		}
@@ -331,7 +340,7 @@ func testManagedCreate(t *testing.T, target core.Media) {
 			if task.Intent.Task != first || task.Intent.Key != idem {
 				t.Fatal("wrong task")
 			}
-			if collect == core.Image {
+			if collect == core.Image && !chain {
 				req, e := db.RecoverRequest(ctx, core.Request{Scope: sc, Key: task.Intent.Key, DomainTask: first, Account: account, Media: media, Model: model, Operation: "generate", InputHash: task.Intent.Digest})
 				check(t, e)
 				call, e := db.Claim(ctx, req)
@@ -350,9 +359,6 @@ func testManagedCreate(t *testing.T, target core.Media) {
 						t.Fatal("duplicate or changed image")
 					}
 					version = fixed
-				}
-				if chain {
-					imageVersion = version
 				}
 				return
 			}
@@ -400,11 +406,22 @@ func testManagedCreate(t *testing.T, target core.Media) {
 				denyAt.Store(projectCalls.Load() + 2)
 				input(inputToken, task.Intent.Digest, 403, parent.SHA256)
 				input(inputToken, task.Intent.Digest, 200, parent.SHA256)
+			} else if collect != "" {
+				if task.Frame != nil {
+					t.Fatal("unexpected frame on text order")
+				}
+				input(inputToken, task.Intent.Digest, 200)
+			}
+			if collect != "" {
 				readerConfig, err = json.Marshal(map[string]string{"origin": inputURL, "token": inputToken})
 				check(t, err)
-				denyAt.Store(projectCalls.Load() + 3)
+				revocation := int32(1)
+				if withFrame {
+					revocation = 3
+				}
+				denyAt.Store(projectCalls.Load() + revocation)
 				if step(ctx) != core.ErrAccess {
-					t.Fatal("revoked frame dispatched")
+					t.Fatal("revoked task dispatched")
 				}
 				denyAt.Store(0)
 				for _, bad := range []string{"busy", "stale", "offline", "missing"} {
@@ -424,8 +441,12 @@ func testManagedCreate(t *testing.T, target core.Media) {
 				check(t, e)
 				defer conn.Close()
 				check(t, conn.SetDeadline(time.Now().Add(time.Minute)))
-				process := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "../core/testdata/composer.py", "video", "stored", work, first, "recover")
-				process.Env = append(os.Environ(), "TEST_INPUT_READER="+string(readerConfig), "TEST_FRAME_CREATE=1", "MUSE_LOCAL_FIXTURES=")
+				process := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "../core/testdata/composer.py", string(media), "stored", work, first, "recover")
+				mode := "TEST_TEXT_CREATE=1"
+				if withFrame {
+					mode = "TEST_FRAME_CREATE=1"
+				}
+				process.Env = append(os.Environ(), "TEST_INPUT_READER="+string(readerConfig), mode, "MUSE_LOCAL_FIXTURES=")
 				process.Stdin, process.Stdout, process.Stderr = conn, conn, os.Stderr
 				process.WaitDelay = 3 * time.Second
 				e = process.Run()
@@ -435,9 +456,9 @@ func testManagedCreate(t *testing.T, target core.Media) {
 				call, e := db.ByKey(ctx, sc, task.Intent.Key)
 				check(t, e)
 				if call.State != core.Running || call.Job == "" || step(ctx) != core.ErrBusy || posts.Load() != 1 {
-					t.Fatal("frame receipt or duplicate submission")
+					t.Fatal("missing receipt or duplicate submission")
 				}
-				checkFrameRecovery(t, ctx, db, sc, c, cfg.RecoveryConfig, socket, verify, call, work, &projectCalls, &denyAt)
+				checkOriginalRecovery(t, withFrame, ctx, db, sc, c, cfg.RecoveryConfig, socket, verify, call, work, &projectCalls, &denyAt)
 				var version string
 				for range 2 {
 					fixed := register(call, version != "")
@@ -455,6 +476,9 @@ func testManagedCreate(t *testing.T, target core.Media) {
 					if result != fixed {
 						t.Fatal("wrong MCP version")
 					}
+				}
+				if chain && media == core.Image {
+					imageVersion = version
 				}
 				if posts.Load() != 1 {
 					t.Fatal("recovery resubmitted")
@@ -517,7 +541,7 @@ func startDomainReader(t *testing.T, ctx context.Context, media core.Media, work
 	return origin, closeReader
 }
 
-func checkFrameRecovery(t *testing.T, ctx context.Context, db *core.Store, sc core.Scope, c Credentials, cfg RecoveryConfig, socket string, verify func(http.Handler), call core.Call, work string, calls, deny *atomic.Int32) {
+func checkOriginalRecovery(t *testing.T, withFrame bool, ctx context.Context, db *core.Store, sc core.Scope, c Credentials, cfg RecoveryConfig, socket string, verify func(http.Handler), call core.Call, work string, calls, deny *atomic.Int32) {
 	t.Helper()
 	ui, api, e := managedRecovery(db, sc, c, "", "", cfg, socket)
 	check(t, e)
@@ -531,15 +555,20 @@ func checkFrameRecovery(t *testing.T, ctx context.Context, db *core.Store, sc co
 		h.ServeHTTP(rr, req)
 		return rr.Code
 	}
-	if post(ui, "frame", "early") != 409 {
+	kind, wrong, finalChecks := "text", "frame", int32(2)
+	if withFrame {
+		kind, wrong, finalChecks = "frame", "text", 4
+	}
+	if post(ui, kind, "early") != 409 {
 		t.Fatal("unverified recovery")
 	}
 	verify(ui)
-	if post(api, "frame", "wrong-port") == 204 || post(ui, "text", "wrong-type") != 409 {
-		t.Fatal("recovery boundary")
+	wrongStatus := post(ui, wrong, "wrong-type")
+	if post(api, kind, "wrong-port") == 204 || (withFrame && wrongStatus != 409) || (!withFrame && wrongStatus != http.StatusMethodNotAllowed) {
+		t.Fatal("recovery boundary", kind, wrongStatus)
 	}
 	deny.Store(calls.Load() + 1)
-	if post(ui, "frame", "revoked") != 409 || calls.Load() != deny.Load() {
+	if post(ui, kind, "revoked") != 409 || calls.Load() != deny.Load() {
 		t.Fatal("project revocation")
 	}
 	deny.Store(0)
@@ -549,17 +578,17 @@ func checkFrameRecovery(t *testing.T, ctx context.Context, db *core.Store, sc co
 	for _, id := range []string{"withdraw", "read"} {
 		check(t, ln.(*net.UnixListener).SetDeadline(time.Now().Add(25*time.Second)))
 		done := make(chan int, 1)
-		go func() { done <- post(ui, "frame", id) }()
+		go func() { done <- post(ui, kind, id) }()
 		conn, e := ln.Accept()
 		check(t, e)
 		defer conn.Close()
 		check(t, conn.SetDeadline(time.Now().Add(time.Minute)))
-		process := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "../../clients/browser/test_muse_original.py", "recover", "video", filepath.Join(work, "desktop"))
+		process := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "../../clients/browser/test_muse_original.py", "recover", string(call.Media), filepath.Join(work, "desktop"))
 		process.Stdin, process.Stdout, process.Stderr = conn, conn, os.Stderr
 		process.WaitDelay = 3 * time.Second
 		before := calls.Load()
 		if id == "withdraw" {
-			deny.Store(before + 3)
+			deny.Store(before + finalChecks - 1)
 		}
 		e = process.Run()
 		conn.Close()
@@ -567,25 +596,29 @@ func checkFrameRecovery(t *testing.T, ctx context.Context, db *core.Store, sc co
 		code := <-done
 		if id == "withdraw" {
 			if code != 409 || calls.Load() != deny.Load() {
-				t.Fatal("final image authorization not enforced", code, calls.Load()-before)
+				t.Fatal("final project authorization not enforced", code, calls.Load()-before)
 			}
 			if _, data, err := db.WorkOriginal(ctx, sc, call.ID, 0); err == nil || len(data) != 0 {
-				t.Fatal("revoked video delivered")
+				t.Fatal("revoked original delivered")
 			}
 			deny.Store(0)
-		} else if code != 204 || calls.Load()-before < 4 {
-			t.Fatal("frame recovery", code, calls.Load()-before)
+		} else if code != 204 || calls.Load()-before < finalChecks {
+			t.Fatal("original recovery", code, calls.Load()-before)
 		}
 	}
 	check(t, ln.Close())
-	if post(ui, "frame", "read") != 409 || post(ui, "frame", "already-delivered") != 204 {
+	if post(ui, kind, "read") != 409 || post(ui, kind, "already-delivered") != 204 {
 		t.Fatal("duplicate recovery")
 	}
 	_, got, e := db.WorkOriginal(ctx, sc, call.ID, 0)
 	check(t, e)
-	want, e := os.ReadFile(filepath.Join(os.Getenv("MUSE_LOCAL_FIXTURES"), "V4-iceland-original.mp4"))
+	name := "V4-iceland-original.mp4"
+	if call.Media == core.Image {
+		name = "I5-iceland.webp"
+	}
+	want, e := os.ReadFile(filepath.Join(os.Getenv("MUSE_LOCAL_FIXTURES"), name))
 	check(t, e)
 	if !bytes.Equal(got, want) {
-		t.Fatal("different video")
+		t.Fatal("different original")
 	}
 }
