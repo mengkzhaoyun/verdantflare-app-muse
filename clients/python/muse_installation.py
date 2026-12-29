@@ -1,5 +1,5 @@
 """Private per-domain installation. Never attach the reader to public MCP routes."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import os
 import json
 from pathlib import Path
@@ -47,6 +47,50 @@ def text_host(media, *, allowed, select_frame=None):
         raise ValueError("invalid_muse_policy")
     return ManagedTextHost(ProjectJournal(path), origin=origin, media=media,
                            token=token, scope=scope, account=account, allowed=allowed, select_frame=select_frame)
+
+
+@contextmanager
+def creation_session(mcp, media, reserved=()):
+    """Bind the domain's own decision for this service lifetime, never a request flag."""
+    policy = getattr(mcp, "muse_execution_policy", None)
+    if getattr(mcp, "muse_host", None) is not None or not callable(policy):
+        raise ValueError("invalid_muse_execution_policy")
+    _, scope, _, token = _config(media, "TOKEN")
+    if token in reserved:
+        raise ValueError("invalid_muse_credentials")
+    select = None
+    if media == "video":
+        origin = os.getenv("MUSE_IMAGE_FRAME_ORIGIN", "")
+        reader = os.getenv("MUSE_IMAGE_FRAME_TOKEN", "")
+        if origin or reader:
+            if (reader in reserved or any(value == reader for name, value in os.environ.items()
+                    if name.endswith("_TOKEN") and name != "MUSE_IMAGE_FRAME_TOKEN")):
+                raise ValueError("invalid_frame_credential")
+            _binding(origin, reader, media, scope)
+            select = frame_selector(origin, reader)
+
+    def current():
+        return (active and getattr(mcp, "muse_host", None) is host
+                and getattr(mcp, "muse_execution_policy", None) is policy)
+
+    def allowed(*args):
+        if not current():
+            return False
+        try:
+            return policy(*args) is True and current()
+        except Exception:
+            return False
+
+    active = False
+    host = text_host(media, allowed=allowed, select_frame=select)
+    mcp.muse_host = host
+    active = True
+    try:
+        yield
+    finally:
+        active = False
+        if getattr(mcp, "muse_host", None) is host:
+            del mcp.muse_host
 
 
 class _ImageReader:

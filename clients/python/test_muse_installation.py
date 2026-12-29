@@ -11,6 +11,49 @@ from muse_task import TextScope
 
 
 class InstallationTest(unittest.TestCase):
+    def test_creation_only_during_verified_host_lifetime(self):
+        from types import SimpleNamespace
+        from muse_installation import creation_session
+        for media in ("image", "video"):
+            with self.subTest(media=media), TemporaryDirectory() as root:
+                domain = media.upper()
+                prefix = "MUSE_" + domain + "_"
+                env = {prefix+"JOURNAL": str(Path(root) / "journal.db"), prefix+"TOKEN": "e"*32,
+                       "MUSE_ORG": "org", "MUSE_USER": "owner", "MUSE_PROJECT": "project",
+                       "MUSE_ACCOUNT": "account", "MUSE_ORIGIN": "https://orders",
+                       domain+"_PROJECT_SERVICE_TOKEN": "p"*32, domain+"_PROJECT_SERVICE_URL": "https://project"}
+                if media == "video":
+                    env.update(MUSE_IMAGE_FRAME_ORIGIN="https://image", MUSE_IMAGE_FRAME_TOKEN="f"*32)
+                decision = lambda *args: True
+                mcp = SimpleNamespace(muse_execution_policy=decision)
+                with patch.dict(os.environ, env, clear=True):
+                    with self.assertRaises(ValueError), creation_session(mcp, media, ["e"*32]):
+                        self.fail("shared dashboard credential")
+                    with creation_session(mcp, media):
+                        old = mcp.muse_host
+                        self.assertEqual(old.select_frame is not None, media == "video")
+                        args = (old.scope, media, old.account, "key", "muse-"+media+"-2", "a"*64)
+                        self.assertTrue(old.allowed(*args))
+                        with self.assertRaises(ValueError), creation_session(mcp, media):
+                            self.fail("overlapping host")
+                        mcp.muse_execution_policy = None
+                        self.assertFalse(old.allowed(*args))
+                        mcp.muse_execution_policy = decision
+                    self.assertFalse(hasattr(mcp, "muse_host"))
+                    with creation_session(mcp, media):
+                        self.assertFalse(old.allowed(*args))
+                        self.assertTrue(mcp.muse_host.allowed(*args))
+                    for policy in (lambda *args: 1, lambda *args: 1/0):
+                        mcp.muse_execution_policy = policy
+                        with creation_session(mcp, media):
+                            self.assertFalse(mcp.muse_host.allowed(*args))
+                    if media == "video":
+                        for bad in ({"MUSE_IMAGE_FRAME_ORIGIN": ""}, {"MUSE_IMAGE_FRAME_TOKEN": ""},
+                                    {"MUSE_IMAGE_FRAME_TOKEN": "p"*32}, {"MUSE_IMAGE_FRAME_TOKEN": "e"*32},
+                                    {"MUSE_IMAGE_FRAME_ORIGIN": "http://remote"}):
+                            with patch.dict(os.environ, bad), self.assertRaises(ValueError), creation_session(mcp, media):
+                                self.fail("untrusted frame reader")
+
     def test_invalid_frame_domain_trust(self):
         from muse_installation import frame_selector
         select = frame_selector("https://image", "x"*32)

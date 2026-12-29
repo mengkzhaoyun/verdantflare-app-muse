@@ -18,7 +18,6 @@ if os.getenv("MUSE_TEST_CLIENT_ROOT"):
     client = Path(os.environ["MUSE_TEST_CLIENT_ROOT"]) / media
 sys.path[:0] = [str(service), str(client)]
 import muse_installation
-from muse_installation import text_host
 
 assert Path(muse_installation.__file__).resolve().parent == client.resolve()
 
@@ -394,44 +393,53 @@ try:
     if mode in ("register", "result"):
         register_video()
         sys.exit()
-    assert call().is_error
-    server.mcp.muse_host = text_host(media, allowed=allowed)
+    from unittest.mock import patch
+    with server._muse_creation():
+        assert call().is_error
     if "frame" in cfg:
         version = cfg.get("version") or "vfa1_11111111-1111-7111-8111-111111111111"
-        resolve = muse_installation.frame_selector(cfg["frame"], cfg["frame_token"])
         ref = dict(artifact_id=version, purpose="first_frame")
         args["references"] = dict(images=[ref])
+        with patch.object(server.mcp, "muse_execution_policy", allowed, create=True), server._muse_creation():
+            assert call().is_error
+        os.environ.update(MUSE_IMAGE_FRAME_ORIGIN=cfg["frame"], MUSE_IMAGE_FRAME_TOKEN=cfg["frame_token"])
+    with patch.object(server.mcp, "muse_execution_policy", allowed, create=True), server._muse_creation():
+        host = server.mcp.muse_host
+        with patch.object(server.mcp, "muse_execution_policy", None):
+            assert call().is_error
+        if "frame" in cfg:
+            assert call(references=dict(images=[ref, ref])).is_error
+            assert call(references=dict(images=[dict(ref, purpose="last_frame")])).is_error
+            assert call(references=dict(images=[dict(ref, artifact_id=version[:-1]+("2" if version[-1] != "2" else "3"))])).is_error
+            assert call(references=dict(images=[dict(ref, sha256=cfg["frame"])])).is_error
+            assert call(image_output=dict(slot=0)).is_error
+        assert call(channel_account_id="other").is_error
+        assert call(idempotency_key="denied").is_error
+        server.CALLER.set(dict(owner, user_id="other"))
         assert call().is_error
-        server.mcp.muse_host = text_host(media, allowed=allowed, select_frame=resolve)
-        assert call(references=dict(images=[ref, ref])).is_error
-        assert call(references=dict(images=[dict(ref, purpose="last_frame")])).is_error
-        assert call(references=dict(images=[dict(ref, artifact_id=version[:-1]+("2" if version[-1] != "2" else "3"))])).is_error
-        assert call(references=dict(images=[dict(ref, sha256=cfg["frame"])])).is_error
-        assert call(image_output=dict(slot=0)).is_error
-    assert call(channel_account_id="other").is_error
-    assert call(idempotency_key="denied").is_error
-    server.CALLER.set(dict(owner, user_id="other"))
+        server.CALLER.set(owner)
+        result = call()
+        assert not result.is_error, result.structured_content.get("error", {}).get("code")
+        data = result.structured_content
+        assert data["status"] == "queued" and data["project_id"] == args["project_id"]
+        assert not any(v in json.dumps(data) for v in (cfg["account"], args["prompt"], cfg["token"]))
+        assert call(prompt="changed").is_error
+        task = data["task_id"]
+        alias = asyncio.run(server.mcp.call_tool(media + ".generate", args))
+        assert not alias.is_error and alias.structured_content["task_id"] == task
+        assert call(aspect_ratio="invalid").is_error
+        assert call(project_id="wrong").is_error
+        assert call(resolution="4k").is_error
+        assert call(idempotency_key="").is_error
+        assert call(prompt="").is_error
+        if media == "image":
+            assert store.try_claim_task(task) == "skipped"
+            assert store.get(task).phase == "muse_queued"
+        else:
+            assert store.get(task).runtime_stage == "muse_queued"
+    assert not hasattr(server.mcp, "muse_host")
+    assert not host.allowed(host.scope, media, cfg["account"], args["idempotency_key"], args["model"], "a"*64)
     assert call().is_error
-    server.CALLER.set(owner)
-    result = call()
-    assert not result.is_error, result.structured_content.get("error", {}).get("code")
-    data = result.structured_content
-    assert data["status"] == "queued" and data["project_id"] == args["project_id"]
-    assert not any(v in json.dumps(data) for v in (cfg["account"], args["prompt"], cfg["token"]))
-    assert call(prompt="changed").is_error
-    task = data["task_id"]
-    alias = asyncio.run(server.mcp.call_tool(media + ".generate", args))
-    assert not alias.is_error and alias.structured_content["task_id"] == task
-    assert call(aspect_ratio="invalid").is_error
-    assert call(project_id="wrong").is_error
-    assert call(resolution="4k").is_error
-    assert call(idempotency_key="").is_error
-    assert call(prompt="").is_error
-    if media == "image":
-        assert store.try_claim_task(task) == "skipped"
-        assert store.get(task).phase == "muse_queued"
-    else:
-        assert store.get(task).runtime_stage == "muse_queued"
     print(json.dumps(task))
 finally:
     server.CALLER.reset(caller)
