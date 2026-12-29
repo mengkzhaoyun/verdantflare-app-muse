@@ -182,9 +182,44 @@ def collect_slot(scope, task, account, data):
             else:
                 raise AssertionError("unauthorized collection")
 
-    def collect(client):
+    from contextlib import nullcontext
+    from unittest.mock import patch
+    from uuid import uuid4
+
+    async def schedule(client):
+        request = str(uuid4())
         client.headers["Authorization"] = "Bearer fixture"
-        return collect_original(media, task, 0, station=client, allowed=allowed)
+        assert not hasattr(server.app.state, "muse_collect")
+        async with server._muse_collection(server.app):
+            assert not hasattr(server.app.state, "muse_collect")
+        policy = lambda *args: args == (scope, media, account, task, 0, request)
+        with patch.object(server.mcp, "muse_collection_policy", policy, create=True), patch(
+                "muse_collection._station", return_value=nullcontext(client)) as factory:
+            async with server._muse_collection(server.app):
+                dispatch = server.app.state.muse_collect
+                try:
+                    await dispatch(request, task, 1)
+                except ProjectMismatch as exc:
+                    assert str(exc) == "archive_authorization_required"
+                else:
+                    raise AssertionError("wrong slot accepted")
+                factory.assert_not_called()
+                try:
+                    return await dispatch(request, task, 0)
+                finally:
+                    try:
+                        await dispatch(request, task, 0)
+                    except ProjectMismatch as exc:
+                        assert str(exc) == "unknown_order_or_replayed_request"
+                    else:
+                        raise AssertionError("request replayed")
+                    factory.assert_called_once_with(media)
+
+    def collect(client):
+        try:
+            return asyncio.run(schedule(client))
+        finally:
+            assert not hasattr(server.app.state, "muse_collect")
 
     check_registration(Path(work), store, scope, task, media, account, data, 0, 1,
                        journal_name="journal.db", collect=collect)
