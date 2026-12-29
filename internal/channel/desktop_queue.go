@@ -212,3 +212,29 @@ func (q *DesktopQueue) collect(ctx context.Context, media core.Media, taskID, ke
 	}
 	return run(r)
 }
+
+// TextRecovery only exposes collection. It cannot attach admission routes,
+// open a sender or grant media access.
+type TextRecovery struct{ queue *DesktopQueue }
+
+func NewTextRecovery(ctx context.Context, store *core.Store, sc core.Scope, account, proof string, lookup func(context.Context, Principal, string) (ProjectTask, error)) (*TextRecovery, error) {
+	if store == nil || lookup == nil {
+		return nil, core.ErrInvalid
+	}
+	if err := store.VerifyDesktopOwner(ctx, sc, account, proof); err != nil {
+		return nil, err
+	}
+	return &TextRecovery{queue: &DesktopQueue{store: store, scope: sc, host: DesktopHost{Account: account, Lookup: lookup}}}, nil
+}
+
+func (r *TextRecovery) Recover(ctx context.Context, id string) error {
+	q := r.queue
+	intent, err := q.store.TextRecoveryIntent(ctx, q.scope, id)
+	if err != nil {
+		return err
+	}
+	if intent.Account != q.host.Account {
+		return core.ErrAccess
+	}
+	return q.CollectBoundOriginal(ctx, intent.Media, intent.DomainTask, intent.Key)
+}

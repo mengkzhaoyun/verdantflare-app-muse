@@ -39,6 +39,10 @@ func ManagedWithBudget(db *core.Store, sc core.Scope, c Credentials, imageBudget
 // ManagedWithDesktop allows a private installation host to supply a validated
 // desktop queue. Tokens, management routes and read permissions are unchanged.
 func ManagedWithDesktop(db *core.Store, sc core.Scope, c Credentials, imageBudget, videoBudget string, queue *channel.DesktopQueue) (management, execution http.Handler, err error) {
+	return managedHandlers(db, sc, c, imageBudget, videoBudget, queue, desktopSocket(), nil)
+}
+
+func managedHandlers(db *core.Store, sc core.Scope, c Credentials, imageBudget, videoBudget string, queue *channel.DesktopQueue, socket string, recovery *desktopRecovery) (management, execution http.Handler, err error) {
 	if db == nil || strings.TrimSpace(c.Station) == "" || sc.Org == "" || sc.Project == "" || sc.User == "" {
 		return nil, nil, errors.New("missing installation scope")
 	}
@@ -58,7 +62,7 @@ func ManagedWithDesktop(db *core.Store, sc core.Scope, c Credentials, imageBudge
 		}
 		seen[key] = true
 	}
-	ui := studioRoutes(db, sc, views(db, sc))
+	ui := studioWithRecovery(db, sc, views(db, sc), socket, recovery)
 	management = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if !bearer(r, c.Management) || !c.matches(sc, r) || single(r, "X-Station-Id") != c.Station || strings.TrimSpace(single(r, "X-Request-Id")) == "" {

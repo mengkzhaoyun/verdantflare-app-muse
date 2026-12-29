@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 
 	"github.com/verdantflarehub/verdantflare-app-muse/internal/core"
@@ -14,8 +15,12 @@ const studioVersion = "0.1.13"
 const partSize = 2 << 20
 
 func studioRoutes(db *core.Store, sc core.Scope, local http.Handler) http.Handler {
+	return studioWithRecovery(db, sc, local, desktopSocket(), nil)
+}
+
+func studioWithRecovery(db *core.Store, sc core.Scope, local http.Handler, socket string, recovery *desktopRecovery) http.Handler {
 	mux := http.NewServeMux()
-	desktopRoutes(mux, sc, desktopSocket(), db)
+	desktopControllerRoutes(mux, sc, socket, db, log.Default(), recovery)
 	files := map[string]string{}
 	for name, mime := range map[string]string{"index.html": "text/html", "app.js": "text/javascript", "app.css": "text/css"} {
 		data, err := assets.ReadFile(name)

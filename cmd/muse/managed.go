@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"github.com/verdantflarehub/verdantflare-app-muse/internal/channel"
 	"github.com/verdantflarehub/verdantflare-app-muse/internal/core"
 	"github.com/verdantflarehub/verdantflare-app-muse/internal/workbench"
 	"log"
@@ -13,10 +14,7 @@ import (
 )
 
 func serveManaged(ctx context.Context, db *core.Store, sc core.Scope) error {
-	management, execution, err := workbench.ManagedWithBudget(db, sc, workbench.Credentials{
-		Station: os.Getenv("MUSE_STATION"), Management: os.Getenv("MUSE_MANAGEMENT_TOKEN"),
-		Image: os.Getenv("MUSE_IMAGE_TOKEN"), Video: os.Getenv("MUSE_VIDEO_TOKEN"),
-	}, os.Getenv("MUSE_IMAGE_BUDGET_TOKEN"), os.Getenv("MUSE_VIDEO_BUDGET_TOKEN"))
+	management, execution, err := managedRoutes(db, sc)
 	if err != nil {
 		return err
 	}
@@ -62,4 +60,23 @@ func serveManaged(ctx context.Context, db *core.Store, sc core.Scope) error {
 		}
 	}
 	return err
+}
+
+func managedRoutes(db *core.Store, sc core.Scope) (http.Handler, http.Handler, error) {
+	c := workbench.Credentials{
+		Station: os.Getenv("MUSE_STATION"), Management: os.Getenv("MUSE_MANAGEMENT_TOKEN"),
+		Image: os.Getenv("MUSE_IMAGE_TOKEN"), Video: os.Getenv("MUSE_VIDEO_TOKEN"),
+	}
+	imageBudget, videoBudget := os.Getenv("MUSE_IMAGE_BUDGET_TOKEN"), os.Getenv("MUSE_VIDEO_BUDGET_TOKEN")
+	cfg := workbench.RecoveryConfig{Account: os.Getenv("MUSE_ACCOUNT"), Readers: make(map[core.Media]channel.TextReaderBinding)}
+	for media, prefix := range map[core.Media]string{core.Image: "MUSE_IMAGE_LOOKUP_", core.Video: "MUSE_VIDEO_LOOKUP_"} {
+		origin, token := os.Getenv(prefix+"ORIGIN"), os.Getenv(prefix+"TOKEN")
+		if origin != "" || token != "" {
+			cfg.Readers[media] = channel.TextReaderBinding{Origin: origin, Token: token}
+		}
+	}
+	if len(cfg.Readers) == 0 {
+		return workbench.ManagedWithBudget(db, sc, c, imageBudget, videoBudget)
+	}
+	return workbench.ManagedWithRecovery(db, sc, c, imageBudget, videoBudget, cfg)
 }

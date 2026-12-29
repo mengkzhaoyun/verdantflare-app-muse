@@ -307,6 +307,11 @@ func TestManagedDesktopQueue(t *testing.T) {
 					if collect() != core.ErrConflict || reader.fetches != 1 {
 						t.Fatal("wrong execution")
 					}
+					intent, err := db.TextRecoveryIntent(ctx, sc, call.ID)
+					check(t, err)
+					if intent.DomainTask != task.Intent.Task || intent.Media != media || intent.State != core.Incomplete {
+						t.Fatal("wrong incomplete recovery intent")
+					}
 					path := "/v1/calls/" + call.ID + "/result"
 					request("GET", path, token, nil, 409)
 					q, e = channel.NewDesktopQueue(ctx, db, sc, proof, host)
@@ -329,6 +334,7 @@ func TestManagedDesktopQueue(t *testing.T) {
 					check(t, q.CollectStream(ctx, media, task.Intent.Task, call.Key, open))
 					check(t, process.Wait())
 					check(t, q.CollectStream(ctx, media, task.Intent.Task, call.Key, open))
+					checkRecoveryRoute(t, db, sc, c, host, proof, call)
 					if opens != 1 || reads != 1 || reader.lookups != 3 || reader.fetches != 1 || request("GET", path, token, nil, 200) != string(data) {
 						t.Fatal("original not recovered exactly once")
 					}

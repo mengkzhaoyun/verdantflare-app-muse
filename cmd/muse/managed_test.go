@@ -1,0 +1,58 @@
+package main
+
+import (
+	"crypto/rand"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/verdantflarehub/verdantflare-app-muse/internal/core"
+)
+
+func TestRecoveryConfiguration(t *testing.T) {
+	db, err := core.Open(t.Context(), filepath.Join(t.TempDir(), "orders.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	sc := core.Scope{Org: "org", User: "owner", Project: "project"}
+	key := func() string { return rand.Text() + rand.Text() }
+	management := key()
+	for k, v := range map[string]string{
+		"MUSE_STATION": "station", "MUSE_MANAGEMENT_TOKEN": management, "MUSE_IMAGE_TOKEN": key(), "MUSE_VIDEO_TOKEN": key(),
+		"MUSE_IMAGE_BUDGET_TOKEN": key(), "MUSE_VIDEO_BUDGET_TOKEN": key(), "MUSE_DESKTOP": "enabled",
+		"MUSE_ACCOUNT": "account", "MUSE_IMAGE_LOOKUP_TOKEN": "", "MUSE_VIDEO_LOOKUP_TOKEN": "", "MUSE_IMAGE_LOOKUP_ORIGIN": "", "MUSE_VIDEO_LOOKUP_ORIGIN": "",
+	} {
+		t.Setenv(k, v)
+	}
+	status := func() int {
+		ui, _, e := managedRoutes(db, sc)
+		if e != nil {
+			t.Fatal(e)
+		}
+		req := httptest.NewRequest("POST", "/internal/muse/recover-text", strings.NewReader(`["call","abcdefff-0000-4000-8000-000000000001"]`))
+		for k, v := range map[string]string{"Authorization": "Bearer " + management, "X-Station-Id": "station", "X-Organization-Id": sc.Org, "X-User-Id": sc.User, "X-Request-Id": "request", "Content-Type": "application/json"} {
+			req.Header.Set(k, v)
+		}
+		rr := httptest.NewRecorder()
+		ui.ServeHTTP(rr, req)
+		return rr.Code
+	}
+	if got := status(); got != 404 && got != 405 {
+		t.Fatal("unexpected default recovery route", got)
+	}
+	t.Setenv("MUSE_IMAGE_LOOKUP_ORIGIN", "https://image")
+	if _, _, err = managedRoutes(db, sc); err == nil {
+		t.Fatal("partial binding")
+	}
+	t.Setenv("MUSE_IMAGE_LOOKUP_TOKEN", key())
+	if status() != 409 {
+		t.Fatal("missing verification")
+	}
+	t.Setenv("MUSE_VIDEO_LOOKUP_ORIGIN", "https://video")
+	t.Setenv("MUSE_VIDEO_LOOKUP_TOKEN", key())
+	if status() != 409 {
+		t.Fatal("dual-domain startup")
+	}
+}

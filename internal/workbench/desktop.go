@@ -45,6 +45,10 @@ func desktopRoutes(mux *http.ServeMux, sc core.Scope, socket string, db *core.St
 }
 
 func desktopRoutesWithLog(mux *http.ServeMux, sc core.Scope, socket string, db *core.Store, logger *log.Logger) {
+	desktopControllerRoutes(mux, sc, socket, db, logger, nil)
+}
+
+func desktopControllerRoutes(mux *http.ServeMux, sc core.Scope, socket string, db *core.Store, logger *log.Logger, recovery *desktopRecovery) {
 	if socket == "" {
 		return
 	}
@@ -54,6 +58,9 @@ func desktopRoutesWithLog(mux *http.ServeMux, sc core.Scope, socket string, db *
 	client := &http.Client{Transport: transport, Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	identity, _ := json.Marshal([]string{sc.Org, sc.User, sc.Project})
 	scope := fmt.Sprintf("%x", sha256.Sum256(identity))
+	if recovery != nil {
+		mux.Handle("POST /internal/muse/recover-text", recovery.handler(client, scope))
+	}
 	// Only remember a successful registration or lookup for this installation.
 	// Browser verification can survive a failed ledger write or gateway restart.
 	var acknowledged atomic.Pointer[string]
@@ -157,6 +164,9 @@ func desktopRoutesWithLog(mux *http.ServeMux, sc core.Scope, socket string, db *
 				} else if sessionID.MatchString(reply.VerificationID) {
 					id := reply.VerificationID
 					acknowledged.Store(&id)
+					if recovery != nil && (act == "check" || act == "confirm") {
+						recovery.verified(r.Context(), db, sc, id, reply.Proof)
+					}
 				}
 			}
 			if st.State == "idle" && st.Checked > 0 {
