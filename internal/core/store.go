@@ -223,11 +223,24 @@ func (s *Store) write(ctx context.Context, fn func(*sql.Tx) error) error {
 // SetGrant is for trusted account administration only. Revoking one medium
 // does not cancel the other. Old queued intents never inherit a new grant.
 func (s *Store) SetGrant(ctx context.Context, org, account string, m Media, on bool) error {
+	return s.setGrant(ctx, org, account, m, on, true)
+}
+
+// SetBoundGrant cannot provision a new account, even if the original binding
+// disappears between controller verification and the write transaction.
+func (s *Store) SetBoundGrant(ctx context.Context, sc Scope, account string, m Media, on bool) error {
+	if !sc.valid() || !strings.HasPrefix(account, "muse_") || !digest.MatchString(strings.TrimPrefix(account, "muse_")) {
+		return ErrInvalid
+	}
+	return s.setGrant(ctx, sc.Org, account, m, on, false)
+}
+
+func (s *Store) setGrant(ctx context.Context, org, account string, m Media, on, provision bool) error {
 	if !valid(org, account) || !m.valid() {
 		return ErrInvalid
 	}
 	return s.write(ctx, func(tx *sql.Tx) error {
-		if on {
+		if on && provision {
 			if _, err := tx.Exec("INSERT OR IGNORE INTO accounts VALUES(?,?)", org, account); err != nil {
 				return err
 			}

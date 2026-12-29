@@ -21,6 +21,15 @@ func main() {
 	sc := core.Scope{Org: os.Getenv("MUSE_ORG"), Project: os.Getenv("MUSE_PROJECT"), User: os.Getenv("MUSE_USER")}
 	secret := os.Getenv("MUSE_LOCAL_SECRET")
 	mode := os.Getenv("MUSE_MODE")
+	if len(os.Args) > 1 {
+		if mode != "managed" || len(os.Args) != 4 || os.Args[1] != "media-grant" {
+			log.Fatal("invalid managed command")
+		}
+		info, err := os.Stat(os.Getenv("MUSE_DB"))
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			log.Fatal("existing order ledger required")
+		}
+	}
 	if mode == "domain-proxy" {
 		if serveDomainProxy(ctx) != nil {
 			log.Fatal("private domain proxy unavailable")
@@ -38,6 +47,14 @@ func main() {
 		log.Fatal("cannot open MUSE_DB")
 	}
 	defer db.Close()
+	if len(os.Args) == 4 {
+		if err := workbench.ManageMediaGrant(ctx, db, sc, os.Getenv("MUSE_ACCOUNT"), core.Media(os.Args[2]), os.Args[3]); err != nil {
+			db.Close()
+			log.Fatal("media grant denied")
+		}
+		log.Printf("media grant %s %s", os.Args[2], os.Args[3])
+		return
+	}
 	if _, err = db.Catalog(ctx, sc); err != nil {
 		log.Fatal("check MUSE_ORG, MUSE_PROJECT, MUSE_USER and database")
 	}
