@@ -16,7 +16,7 @@ import (
 
 // The installation owns the socket directory. Only an idle controller
 // verified in this gateway session may prepare an in-memory handoff.
-type textSender struct {
+type desktopSender struct {
 	controller, verification, revision, account string
 	scope                                       core.Scope
 }
@@ -25,9 +25,9 @@ var submissionDigest = regexp.MustCompile("^[0-9a-f]{64}$")
 
 // open implements DesktopHost.Open. The preamble only locates the domain
 // record. DispatchDesktop must still authorize every step before the click.
-func (s textSender) open(ctx context.Context, r core.Request) (io.ReadWriteCloser, []byte, []core.ReferenceData, error) {
+func (s desktopSender) open(ctx context.Context, r core.Request) (io.ReadWriteCloser, []byte, []core.ReferenceData, error) {
 	if !filepath.IsAbs(s.controller) || !sessionID.MatchString(s.verification) || !sessionID.MatchString(s.revision) ||
-		s.scope != r.Scope || s.account != r.Account || r.Source != nil || r.Import != nil ||
+		s.scope != r.Scope || s.account != r.Account || r.Import != nil ||
 		(r.Media != core.Image && r.Media != core.Video) || r.Model != "muse-"+string(r.Media)+"-2" ||
 		r.Operation != "generate" || !submissionDigest.MatchString(r.InputHash) {
 		return nil, nil, nil, core.ErrAccess
@@ -40,6 +40,13 @@ func (s textSender) open(ctx context.Context, r core.Request) (io.ReadWriteClose
 	identity, _ := json.Marshal([]string{r.Org, r.User, r.Project})
 	scope := fmt.Sprintf("%x", sha256.Sum256(identity))
 	header := []string{"submit-text-v1", scope, s.verification, s.revision, string(r.Media), r.Account, r.DomainTask, r.Key, r.InputHash}
+	if r.Source != nil {
+		if r.Media != core.Video || !submissionDigest.MatchString(r.Source.SHA256) || r.Source.Slot < 0 || !recoveryID.MatchString(r.Source.ID) {
+			return nil, nil, nil, core.ErrAccess
+		}
+		header[0] = "submit-frame-v1"
+		header = append(header, r.Source.SHA256)
+	}
 	dialer := net.Dialer{Timeout: 5 * time.Second}
 	conn, err := dialer.DialContext(ctx, "unix", filepath.Join(filepath.Dir(s.controller), "submit.sock"))
 	if err != nil {

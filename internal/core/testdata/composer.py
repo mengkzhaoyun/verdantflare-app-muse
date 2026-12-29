@@ -9,7 +9,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "clients/browser"))
 from test_muse_composer import HTML, PREVIEWS
 import os
-from muse_composer import Attachment, Trace
+from muse_composer import Trace
 from muse_desktop import Controller, Viewer
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "clients/python"))
 from muse_task import TextScope, validate_record
@@ -63,7 +63,7 @@ def run(pw, root, media):
               fetch('/__offline__', {method:'POST', body:JSON.stringify({media,message:field.value})});
             }, true)""", media)
             def decode(res):
-                if recovering:
+                if recovering or first_frame:
                     from test_muse_original import ViewerTests
                     history = ViewerTests()
                     history.page = page
@@ -75,8 +75,9 @@ def run(pw, root, media):
                                       decode, timeout=3000)
         return subscribe
 
+    first_frame = sys.argv[2] == "first-frame"
     recovering = len(sys.argv) == 6 and sys.argv[5] == "recover"
-    if recovering:
+    if recovering or first_frame:
         identity = json.dumps(["muse-orders-v1", "org", "owner", "project", proof], separators=(",", ":"))
         account = "muse_" + sha256(identity.encode()).hexdigest()
     else:
@@ -133,18 +134,16 @@ def run(pw, root, media):
     image = media == "image"
     params = {"engine" if image else "route": "muse", "project_id": "project",
               "model": model, "prompt": payload["message"]}
-    attachments = ()
-    if sys.argv[2] == "first-frame":
-        data = (Path(os.environ["MUSE_LOCAL_FIXTURES"]) / "I5-iceland.webp").read_bytes()
-        digest = sha256(data).hexdigest()
+    if first_frame:
+        assert "MUSE_LOCAL_FIXTURES" not in os.environ
+        digest = sys.argv[3]
         artifact = "vfa1_11111111-1111-7111-8111-111111111111"
         params.update(artifact_id=artifact, duration_seconds=5,
                       image_output=dict(artifact_id=artifact, image_task="imgtask-1111111111111111",
                                         slot=0, sha256=digest))
-        attachments = (Attachment(data, "image/webp", digest),)
 
     prefix = "请生成一张图片。" if image else "请生成一段视频。"
-    if attachments:
+    if first_frame:
         prefix = "请以第一张附件图片为首帧生成一段视频。时长 5 秒。"
     payload["message"] = prefix + "\ntest prompt"
 
@@ -164,9 +163,21 @@ def run(pw, root, media):
             super().send(event)
 
     with patch.object(Viewer, "launch", launch):
-        dispatch_task(owner, task, reload_task=lambda: task, observe=observe, stream=TestStream(sys.stdin, sys.stdout),
-                      attachments=attachments,
-                      render=render_message)
+        if first_frame:
+            from muse_dispatch import serve_submission
+            owner.close()
+            owner.online = True
+            owner.verification_id = "abcdefff-0000-4000-8000-000000000003"
+            owner.revision = "abcdefff-0000-4000-8000-000000000002"
+
+            def load(**query):
+                assert query["frame_digest"] == task.frame.sha256
+                return task
+
+            serve_submission(owner, sys.stdin.buffer, sys.stdout.buffer, load=load, observe=observe)
+        else:
+            dispatch_task(owner, task, reload_task=lambda: task, observe=observe,
+                          stream=TestStream(sys.stdin, sys.stdout), render=render_message)
     assert len(requests) == 1 and owner.worker_cancel is None
 
 

@@ -131,6 +131,36 @@ class DesktopStream:
         self.send(event)
         return self.reader.readline(4) == (b"ok\n" if self.binary else "ok\n")
 
+    def first_frame(self, proof, digest):
+        from muse_composer import Attachment
+        from muse_image import inspect_image
+        if not self.binary:
+            raise ComposerStopped("invalid_frame_transfer")
+        self.send([proof, "frame-v1", "0"])
+        header = self.reader.read(4)
+        size = int.from_bytes(header, "big")
+        if len(header) != 4 or not 0 < size <= 256 << 20:
+            raise ComposerStopped("invalid_frame_transfer")
+        data = bytearray()
+        while len(data) < size:
+            if data:
+                self.send([proof, "frame-v1", str(len(data))])
+            length = min(512 << 10, size - len(data))
+            chunk = self.reader.read(length)
+            if len(chunk) != length:
+                raise ComposerStopped("incomplete_frame")
+            data.extend(chunk)
+        if sha256(data).hexdigest() != digest:
+            raise ComposerStopped("frame_changed")
+        content = bytes(data)
+        mime = ("image/webp" if content.startswith(b"RIFF") else
+                "image/png" if content.startswith(b"\x89PNG") else "image/jpeg")
+        try:
+            inspect_image(content, mime)
+        except ValueError:
+            raise ComposerStopped("invalid_frame") from None
+        return Attachment(content, mime, digest)
+
 
 def serve_submission(owner, source, sink, *, load, observe):
     """One private connection, one domain lookup identity, no caller-provided draft.
@@ -145,11 +175,15 @@ def serve_submission(owner, source, sink, *, load, observe):
         fields = json.loads(line)
     except ValueError:
         raise ComposerStopped("invalid_submission") from None
-    if not isinstance(fields, list) or len(fields) != 9 or not all(isinstance(v, str) for v in fields):
+    if not isinstance(fields, list) or len(fields) not in (9, 10) or not all(isinstance(v, str) for v in fields):
         raise ComposerStopped("invalid_submission")
-    version, scope, verification, revision, media, account, task_id, key, digest = fields
+    version, scope, verification, revision, media, account, task_id, key, digest = fields[:9]
+    frame_hash = fields[9] if len(fields) == 10 else None
+    if frame_hash is not None and (version != "submit-frame-v1" or media != "video"
+                                   or not re.fullmatch("[a-f0-9]{64}", frame_hash)):
+        raise ComposerStopped("invalid_submission")
     nonce = r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}"
-    if (version != "submit-text-v1" or media not in ("image", "video")
+    if ((frame_hash is None and version != "submit-text-v1") or media not in ("image", "video")
             or not all(re.fullmatch(nonce, v) for v in (verification, revision))
             or not all(re.fullmatch("[a-f0-9]{64}", v) for v in (scope, digest))
             or not all(re.fullmatch("[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,191}", v) for v in (account, task_id, key))):
@@ -163,14 +197,19 @@ def serve_submission(owner, source, sink, *, load, observe):
 
     def reload_task():
         current()
-        row = load(media=media, account=account, task_id=task_id, key=key, digest=digest)
+        query = dict(media=media, account=account, task_id=task_id, key=key, digest=digest)
+        if frame_hash:
+            query["frame_digest"] = frame_hash
+        row = load(**query)
         binding = row.binding()
         expected = dict(schema_version=1, domain_task_id=task_id, idempotency_key=key,
                         channel_account_id=account, model_id="muse-" + media + "-2",
                         operation="generate", input_sha256=digest)
-        if (row.media != media or row.purpose != "generate" or row.frame or row.pin or row.references
-                or binding.get("kind") != "text" or binding.get("media") != media
-                or binding.get("purpose") != "generate" or _scope_id(binding["scope"]) != scope
+        kind, purpose = ("task_output", "first_frame") if frame_hash else ("text", "generate")
+        if (row.media != media or row.purpose != purpose or row.pin or row.references
+                or bool(row.frame) != bool(frame_hash) or (frame_hash and row.frame.sha256 != frame_hash)
+                or binding.get("kind") != kind or binding.get("media") != media
+                or binding.get("purpose") != purpose or _scope_id(binding["scope"]) != scope
                 or binding.get("intent") != expected):
             raise ComposerStopped("submission_mismatch")
         current()
@@ -244,7 +283,7 @@ def dispatch_task(owner, task, *, reload_task, render, observe, stream,
     """Use a validated ProjectTask and host-supplied renderer, never MCP input.
 
     Only the final event needs no acknowledgement. The caller closes the private
-    stream on every exit. No prompt, attachment bytes or email enter the stream.
+    stream on every exit. Only the gateway may return claimed frame bytes.
     """
     binding = task.binding()
     intent, scope = binding["intent"], binding["scope"]
@@ -257,7 +296,9 @@ def dispatch_task(owner, task, *, reload_task, render, observe, stream,
     if task.pin:
         expected.append(task.pin.sha256)
     expected.extend(item.sha256 for item in task.references)
-    if ([item.digest for item in files] != expected or
+    if task.frame and (files or task.pin or task.references or task.media != "video" or not stream.binary):
+        raise ComposerStopped("invalid_frame_transfer")
+    if ((not task.frame and [item.digest for item in files] != expected) or
             any(sha256(item.content).hexdigest() != item.digest for item in files)
             or (verify_files is not None and not callable(verify_files))):
         raise ComposerStopped("attachment_mismatch")
@@ -307,6 +348,8 @@ def dispatch_task(owner, task, *, reload_task, render, observe, stream,
                  intent["channel_account_id"], task.media, intent["model_id"], intent["operation"], digest, *expected]
         if stream.exchange(ready) is not True:
             raise ComposerStopped("not_claimed")
+        if task.frame:
+            files = (stream.first_frame(proof, task.frame.sha256),)
         receipt = sender.send_once(message, files, verify_files=verify)
         try:
             stream.send([proof, "done", receipt.job])

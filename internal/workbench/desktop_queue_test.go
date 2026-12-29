@@ -140,7 +140,7 @@ func testManagedDesktopQueue(t *testing.T, recoverMissing bool) {
 						ln, e := net.Listen("unix", filepath.Join(dir, "submit.sock"))
 						check(t, e)
 						defer ln.Close()
-						sender := textSender{scope: sc, account: account, controller: filepath.Join(dir, "control.sock"),
+						sender := desktopSender{scope: sc, account: account, controller: filepath.Join(dir, "control.sock"),
 							verification: "abcdefff-0000-4000-8000-000000000003", revision: "abcdefff-0000-4000-8000-000000000002"}
 						pipe, _, _, e := sender.open(ctx, r)
 						check(t, e)

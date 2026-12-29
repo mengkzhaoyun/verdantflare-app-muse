@@ -3,9 +3,11 @@ package core
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"slices"
+	"strconv"
 )
 
 // DispatchDesktop consumes one trusted, private duplex stream from the browser
@@ -105,6 +107,39 @@ func (d *desktopSender) Inspect(ctx context.Context) (WebsiteReadiness, error) {
 	}
 }
 
+// Only a freshly claimed Video task can consume its own immutable Image
+// output. The browser requests consecutive chunks and never chooses a path,
+// parent order or range. Each request revalidates the live desktop grant.
+func (d *desktopSender) sendFrame(ctx context.Context, source []byte) error {
+	if d.req.Source == nil || d.req.Media != Video || d.req.Import != nil || len(source) == 0 || len(source) > 256<<20 || hash(source) != d.req.Source.SHA256 {
+		return ErrIntegrity
+	}
+	for offset := 0; offset < len(source); {
+		event, err := d.next(ctx, Unknown)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(event, []string{"frame-v1", strconv.Itoa(offset)}) {
+			return ErrConflict
+		}
+		end := min(offset+(512<<10), len(source))
+		var frame []byte
+		if offset == 0 {
+			frame = binary.BigEndian.AppendUint32(make([]byte, 0, 4+end), uint32(len(source)))
+			frame = append(frame, source[:end]...)
+		} else {
+			frame = source[offset:end]
+		}
+		if n, err := d.out.Write(frame); err != nil {
+			return err
+		} else if n != len(frame) {
+			return io.ErrShortWrite
+		}
+		offset = end
+	}
+	return nil
+}
+
 func (d *desktopSender) Submit(ctx context.Context, w WebsiteIntent, source []byte, refs []ReferenceData, pin PinReceipt) (WebsiteAcceptance, error) {
 	expected := []string{"claim", w.InputHash}
 	if len(source) > 0 {
@@ -115,6 +150,11 @@ func (d *desktopSender) Submit(ctx context.Context, w WebsiteIntent, source []by
 	}
 	if err := d.ack(ctx); err != nil {
 		return WebsiteAcceptance{}, err
+	}
+	if d.req.Media == Video && d.req.Source != nil {
+		if err := d.sendFrame(ctx, source); err != nil {
+			return WebsiteAcceptance{}, err
+		}
 	}
 	claimed := false
 	var receipt WebsiteAcceptance

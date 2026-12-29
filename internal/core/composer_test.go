@@ -2,7 +2,9 @@ package core
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"net"
@@ -74,6 +76,15 @@ func TestComposerLedger(t *testing.T) {
 				run, cancel := context.WithTimeout(ctx, 40*time.Second)
 				defer cancel()
 				cmd := exec.CommandContext(run, "python", "-B", "-X", "utf8", "testdata/composer.py", string(media), mode)
+				if mode == "first-frame" {
+					cmd.Args = append(cmd.Args, r.Source.SHA256)
+					cmd.Env = []string{}
+					for _, v := range os.Environ() {
+						if !strings.HasPrefix(v, "MUSE_LOCAL_FIXTURES=") {
+							cmd.Env = append(cmd.Env, v)
+						}
+					}
+				}
 				cmd.Stderr = os.Stderr
 				out, err := cmd.StdoutPipe()
 				must(t, err)
@@ -88,7 +99,14 @@ func TestComposerLedger(t *testing.T) {
 						cmd.Wait()
 					}
 				}()
-				_, err = io.WriteString(in, account+"\n")
+				if mode == "first-frame" {
+					identity, _ := json.Marshal([]string{r.Org, r.User, r.Project})
+					err = json.NewEncoder(in).Encode([]string{"submit-frame-v1", hash(identity),
+						"abcdefff-0000-4000-8000-000000000003", "abcdefff-0000-4000-8000-000000000002",
+						string(media), account, r.DomainTask, r.Key, r.InputHash, r.Source.SHA256})
+				} else {
+					_, err = io.WriteString(in, account+"\n")
+				}
 				must(t, err)
 				pipe := browserPipe{out, in}
 				err = s.DispatchDesktop(run, r, nil, nil, pipe)
@@ -211,6 +229,83 @@ func TestDesktopDispatchGuards(t *testing.T) {
 			}
 			if c.Job != "" || c.Accepted != nil || c.State != state {
 				t.Fatal("incorrect state", c.State)
+			}
+		})
+	}
+}
+
+func TestFrameTransferStopsBeforeNextChunk(t *testing.T) {
+	for _, mode := range []string{"revoke-image", "revoke-video", "repeat", "skip", "claim", "other-owner"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			s := database(t, filepath.Join(t.TempDir(), "orders.db"))
+			proof := strings.Repeat("1", 64)
+			r := request(Video, "video")
+			account, e := desktopAccount(r.Scope, proof)
+			must(t, e)
+			must(t, s.BindDesktopAccount(ctx, r.Scope, proof))
+			for _, media := range []Media{Image, Video} {
+				must(t, s.SetGrant(ctx, r.Org, account, media, true))
+			}
+			parent := request(Image, "parent")
+			parent.Account, parent.Model = account, "muse-image-2"
+			base := start(t, s, parent)
+			const size = 512 << 10
+			source := bytes.Repeat([]byte("s"), size+10)
+			must(t, s.RecordReceipt(ctx, base, "parent-job", ""))
+			must(t, s.Manifest(ctx, base, "parent-job", []Original{original(Image, source)}))
+			must(t, s.Deliver(ctx, base, "parent-job", 0, source))
+			r.Account, r.Model = account, "muse-video-2"
+			r.Source = &ImageSource{ID: base.ID, SHA256: hash(source)}
+			_, e = s.Enqueue(ctx, r)
+			must(t, e)
+			host, worker := net.Pipe()
+			defer worker.Close()
+			must(t, worker.SetDeadline(time.Now().Add(8*time.Second)))
+			result := make(chan error, 1)
+			go func() { result <- s.DispatchDesktop(ctx, r, nil, nil, host) }()
+			enc := json.NewEncoder(worker)
+			must(t, enc.Encode([]string{proof, "ready", r.Org, r.User, r.Project, r.DomainTask, r.Key, account, string(r.Media), r.Model, r.Operation, r.InputHash, r.Source.SHA256}))
+			ack := make([]byte, 3)
+			_, e = io.ReadFull(worker, ack)
+			must(t, e)
+			if string(ack) != "ok\n" {
+				t.Fatal("ready")
+			}
+			must(t, enc.Encode([]string{proof, "frame-v1", "0"}))
+			chunk := make([]byte, size+4)
+			_, e = io.ReadFull(worker, chunk)
+			must(t, e)
+			if binary.BigEndian.Uint32(chunk) != uint32(len(source)) || !bytes.Equal(chunk[4:], source[:size]) {
+				t.Fatal("wrong first chunk")
+			}
+			next := []string{proof, "frame-v1", "524288"}
+			switch mode {
+			case "revoke-image":
+				must(t, s.SetGrant(ctx, r.Org, account, Image, false))
+			case "revoke-video":
+				must(t, s.SetGrant(ctx, r.Org, account, Video, false))
+			case "repeat":
+				next[2] = "0"
+			case "skip":
+				next[2] = "524289"
+			case "claim":
+				next = []string{proof, "claim", r.InputHash, r.Source.SHA256}
+			case "other-owner":
+				next[0] = strings.Repeat("2", 64)
+			}
+			must(t, enc.Encode(next))
+			if n, e := worker.Read(ack); n != 0 || e != io.EOF {
+				t.Fatal("unexpected transfer", n, e)
+			}
+			if e := <-result; e != ErrAccess && e != ErrConflict {
+				t.Fatal("unexpected refusal", e)
+			}
+			call, e := s.ByKey(ctx, r.Scope, r.Key)
+			must(t, e)
+			if call.State != Unknown || call.Accepted != nil || call.Job != "" {
+				t.Fatal("unsafe retry or false acceptance")
 			}
 		})
 	}

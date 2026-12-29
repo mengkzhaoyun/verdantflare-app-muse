@@ -24,6 +24,27 @@ def source(media="image", purpose="generate", **options):
 
 
 class StoredDispatchTests(unittest.TestCase):
+    def test_frame_transfer_rejects_short_replaced_and_invalid_originals(self):
+        from hashlib import sha256
+        import sys
+        self.addCleanup(setattr, sys, "path", sys.path)
+        sys.path = [*sys.path, str(Path(__file__).resolve().parents[1] / "python")]
+        from muse_dispatch import DesktopStream
+        data = b"not an image"
+        expected = sha256(data).hexdigest()
+        for size, raw, digest, error in (
+                (0, b"", expected, "invalid_frame_transfer"),
+                ((256 << 20)+1, b"", expected, "invalid_frame_transfer"),
+                (len(data), data[:-1], expected, "incomplete_frame"),
+                (len(data), data, "0"*64, "frame_changed"),
+                (len(data), data, expected, "invalid_frame")):
+            with self.subTest(error=error):
+                source = io.BytesIO(size.to_bytes(4, "big")+raw)
+                sink = io.BytesIO()
+                with self.assertRaisesRegex(ComposerStopped, error):
+                    DesktopStream(source, sink, binary=True).first_frame("proof", digest)
+                self.assertEqual(json.loads(sink.getvalue()), ["proof", "frame-v1", "0"])
+
     def test_submission_refuses_stale_or_changed_work(self):
         import threading
         from muse_dispatch import serve_submission
