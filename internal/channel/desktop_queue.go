@@ -174,8 +174,8 @@ func (q *DesktopQueue) Collect(ctx context.Context, media core.Media, taskID, ke
 
 // CollectBoundOriginal resolves the domain task before opening the fixed
 // installation socket. It is not exposed as a public request handler.
-func (q *DesktopQueue) CollectBoundOriginal(ctx context.Context, media core.Media, taskID, key string) error {
-	return q.collect(ctx, media, taskID, key, func(r core.Request) error { return q.store.CollectBoundOriginal(ctx, r) })
+func (q *DesktopQueue) CollectBoundOriginal(ctx context.Context, media core.Media, taskID, key, controller string) error {
+	return q.collect(ctx, media, taskID, key, func(r core.Request) error { return q.store.CollectBoundOriginal(ctx, r, controller) })
 }
 
 func (q *DesktopQueue) CollectStream(ctx context.Context, media core.Media, taskID, key string, open core.OpenOriginal) error {
@@ -215,16 +215,19 @@ func (q *DesktopQueue) collect(ctx context.Context, media core.Media, taskID, ke
 
 // TextRecovery only exposes collection. It cannot attach admission routes,
 // open a sender or grant media access.
-type TextRecovery struct{ queue *DesktopQueue }
+type TextRecovery struct {
+	queue      *DesktopQueue
+	controller string
+}
 
-func NewTextRecovery(ctx context.Context, store *core.Store, sc core.Scope, account, proof string, lookup func(context.Context, Principal, string) (ProjectTask, error)) (*TextRecovery, error) {
-	if store == nil || lookup == nil {
+func NewTextRecovery(ctx context.Context, store *core.Store, sc core.Scope, account, proof, controller string, lookup func(context.Context, Principal, string) (ProjectTask, error)) (*TextRecovery, error) {
+	if store == nil || controller == "" || lookup == nil {
 		return nil, core.ErrInvalid
 	}
 	if err := store.VerifyDesktopOwner(ctx, sc, account, proof); err != nil {
 		return nil, err
 	}
-	return &TextRecovery{queue: &DesktopQueue{store: store, scope: sc, host: DesktopHost{Account: account, Lookup: lookup}}}, nil
+	return &TextRecovery{controller: controller, queue: &DesktopQueue{store: store, scope: sc, host: DesktopHost{Account: account, Lookup: lookup}}}, nil
 }
 
 func (r *TextRecovery) Recover(ctx context.Context, id string) error {
@@ -236,5 +239,5 @@ func (r *TextRecovery) Recover(ctx context.Context, id string) error {
 	if intent.Account != q.host.Account {
 		return core.ErrAccess
 	}
-	return q.CollectBoundOriginal(ctx, intent.Media, intent.DomainTask, intent.Key)
+	return q.CollectBoundOriginal(ctx, intent.Media, intent.DomainTask, intent.Key, r.controller)
 }

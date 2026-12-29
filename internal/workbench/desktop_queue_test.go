@@ -37,9 +37,20 @@ func (p desktopProcess) Close() error {
 }
 
 func TestManagedDesktopQueue(t *testing.T) {
+	testManagedDesktopQueue(t, false)
+}
+
+func TestManagedDesktopQueueRecovery(t *testing.T) {
+	if os.Getenv("MUSE_BROWSER_TEST") != "1" || os.Getenv("MUSE_LOCAL_FIXTURES") == "" || os.Getenv("MUSE_DOMAIN_CHECKOUT") == "" {
+		t.Skip("requires offline browser, local originals and both task stores")
+	}
+	testManagedDesktopQueue(t, true)
+}
+
+func testManagedDesktopQueue(t *testing.T, recoverMissing bool) {
 	for _, media := range []core.Media{core.Image, core.Video} {
 		t.Run(string(media), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 			defer cancel()
 			db, err := core.Open(ctx, filepath.Join(t.TempDir(), "orders.db"))
 			check(t, err)
@@ -116,6 +127,9 @@ func TestManagedDesktopQueue(t *testing.T) {
 						return nil, nil, nil, core.ErrBusy
 					}
 					process = exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "../core/testdata/composer.py", string(r.Media), mode, work, r.DomainTask)
+					if recoverMissing {
+						process.Args = append(process.Args, "recover")
+					}
 					process.Stderr = os.Stderr
 					out, e := process.StdoutPipe()
 					check(t, e)
@@ -331,10 +345,15 @@ func TestManagedDesktopQueue(t *testing.T) {
 						check(t, process.Start())
 						return desktopProcess{out, in}, nil
 					}
+					profile := ""
+					if recoverMissing {
+						profile = filepath.Join(work, "desktop")
+					} else {
+						check(t, q.CollectStream(ctx, media, task.Intent.Task, call.Key, open))
+						check(t, process.Wait())
+					}
+					reads += checkRecoveryRoute(t, db, sc, c, host, proof, call, profile)
 					check(t, q.CollectStream(ctx, media, task.Intent.Task, call.Key, open))
-					check(t, process.Wait())
-					check(t, q.CollectStream(ctx, media, task.Intent.Task, call.Key, open))
-					checkRecoveryRoute(t, db, sc, c, host, proof, call)
 					if opens != 1 || reads != 1 || reader.lookups != 3 || reader.fetches != 1 || request("GET", path, token, nil, 200) != string(data) {
 						t.Fatal("original not recovered exactly once")
 					}

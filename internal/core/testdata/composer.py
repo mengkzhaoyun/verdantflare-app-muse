@@ -80,6 +80,10 @@ def run(pw, root, media):
         restarted.handle("status", {"scope": scope})
         saved_task = journal.load(store, media=media, scope=scope_obj, account=account, task=sys.argv[4])
         assert stored_trace(restarted, saved_task, render_message(saved_task), proof, expected_job=job) == trace
+        if len(sys.argv) == 6 and sys.argv[5] == "recover":
+            # Replay the browser's observed request in the offline history page.
+            (root / "message.txt").write_text(requests[0].post_data_json["message"], encoding="utf8")
+            return
         # A later cancellation must block fresh submission without hiding history.
         from muse_project import ProjectMismatch
         task_id = sys.argv[4]
@@ -140,4 +144,5 @@ def run(pw, root, media):
 
 if __name__ == "__main__":
     with TemporaryDirectory() as folder, sync_playwright() as pw:
-        run(pw, Path(folder), sys.argv[1])
+        root = Path(sys.argv[3]) / "desktop" if len(sys.argv) == 6 and sys.argv[5] == "recover" else Path(folder)
+        run(pw, root, sys.argv[1])

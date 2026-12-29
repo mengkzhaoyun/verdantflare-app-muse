@@ -13,6 +13,8 @@ from muse_original import measure_original, read_viewer, transfer_original, vide
 
 
 class ViewerTests(unittest.TestCase):
+    prompt = "fixture prompt"
+
     def setUp(self):
         pw = sync_playwright().start()
         self.addCleanup(pw.stop)
@@ -25,13 +27,13 @@ class ViewerTests(unittest.TestCase):
         page.goto("https://muse.ai/")
 
     def activity(self, media, trace):
-        self.page.evaluate("""([media,message,execution,job]) => {
+        self.page.evaluate("""([media,message,execution,job,prompt]) => {
           const image = media==='image';
           const row = document.createElement('section');
           row.dataset.messageId = message;
           const child = row.appendChild(document.createElement('span'));
           child.__reactFiberTest = {memoizedProps:{msg:{role:'user',id:message,messageId:message,
-            rootMessageExecutionId:execution,content:'fixture prompt'}}};
+            rootMessageExecutionId:execution,content:prompt}}};
           document.body.append(row);
           if (!image) {
             const reply = document.createElement('section');
@@ -51,7 +53,7 @@ class ViewerTests(unittest.TestCase):
             goal_actions:[step],goal_actions_has_more:false,finish_status:{status:'success'}};
           button.__reactFiberTest = {stateNode:null,memoizedProps:{action:{
             type:'goal',message_id:id,status:'success',details}}};
-        }""", [media, trace.message, trace.execution, trace.job])
+        }""", [media, trace.message, trace.execution, trace.job, self.prompt])
 
     def video_steps(self, trace):
         self.page.evaluate("""job => {
@@ -145,7 +147,7 @@ class ViewerTests(unittest.TestCase):
         self.activity(media, trace)
         if not image:
             self.video_steps(trace)
-            detail = video_detail(self.page, trace, "fixture prompt", current=lambda _: True)
+            detail = video_detail(self.page, trace, self.prompt, current=lambda _: True)
             self.assertEqual(detail["path"], "workspace/video-projects/"+job+"/original.mp4")
             self.page.evaluate("""path => {
               const el = document.querySelector('video'), src = el.currentSrc;
@@ -154,7 +156,7 @@ class ViewerTests(unittest.TestCase):
               el.__reactFiberTest = {memoizedProps:{src,mediaItem,source:{url:src}},
                                      return:{memoizedProps:{src:originalSource,goalActions:reports}}};
             }""", detail["path"])
-            return trace, video_identifier(self.page, trace, "fixture prompt",
+            return trace, video_identifier(self.page, trace, self.prompt,
                                            current=lambda thread: thread == "thread"), data
         self.page.evaluate("""([execution,size]) => {
           const el = document.querySelector('img'), filename='source.webp';
@@ -174,7 +176,7 @@ class ViewerTests(unittest.TestCase):
           mount('output',{presentations:[{kind:'image',hostMessageId:'output',
             presentationMessageId:'output',presentationId:'presentation',data:{images:[publishedImage]}}]});
         }""", [trace.execution, len(data)])
-        return trace, image_identifier(self.page, trace, "fixture prompt",
+        return trace, image_identifier(self.page, trace, self.prompt,
                                        current=lambda thread: thread == "thread"), data
 
     @unittest.skipUnless(os.environ.get("MUSE_LOCAL_FIXTURES"), "private archives")
@@ -280,7 +282,9 @@ class ViewerTests(unittest.TestCase):
                 self.assertTrue(payload[:len(data)] == data)
                 self.assertTrue(payload[len(data):].startswith(b'["complete-v1"'))
 
-    def serve(self, media):
+    def serve(self, media, root=None):
+        if root is not None:
+            self.prompt = (root / "message.txt").read_text(encoding="utf8")
         from tempfile import TemporaryDirectory
         from unittest.mock import Mock, patch
         from muse_dispatch import _scope_id, _save_receipt, serve_original
@@ -291,15 +295,18 @@ class ViewerTests(unittest.TestCase):
                        intent=dict(idempotency_key="socket"))
         scope = _scope_id(binding["scope"])
         with TemporaryDirectory() as tmp:
-            owner = Controller(Path(tmp), Mock(), lambda: True)
+            owner = Controller(root or Path(tmp), Mock(), lambda: True)
             folder = owner.root / scope
-            (folder / "profile").mkdir(parents=True)
-            owner.handle("status", dict(scope=scope))
-            owner.salt = "00"*32
-            owner.viewer.address.return_value = "sample@example.invalid"
-            owner.observe("check", folder)
-            proof = owner.observe("confirm", folder)
-            _save_receipt(owner, media, binding, "fixture prompt", proof, trace)
+            if root is None:
+                (folder / "profile").mkdir(parents=True)
+                owner.handle("status", dict(scope=scope))
+                owner.salt = "00"*32
+                owner.viewer.address.return_value = "sample@example.invalid"
+                owner.observe("check", folder)
+                proof = owner.observe("confirm", folder)
+                _save_receipt(owner, media, binding, "fixture prompt", proof, trace)
+            else:
+                owner.handle("status", dict(scope=scope))
             with patch("muse_worker.Viewer") as factory, patch.object(self.page, "goto") as goto:
                 goto.return_value.ok = True
                 viewer = factory.return_value
@@ -374,11 +381,13 @@ class ViewerTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] in (["image"], ["video"], ["socket","image"], ["socket","video"]):
+    if (len(sys.argv) == 4 and sys.argv[1] == "recover") or sys.argv[1:] in (["image"], ["video"], ["socket","image"], ["socket","video"]):
         test = ViewerTests()
         try:
             test.setUp()
-            if sys.argv[1] == "socket":
+            if sys.argv[1] == "recover":
+                test.serve(sys.argv[2], Path(sys.argv[3]))
+            elif sys.argv[1] == "socket":
                 test.serve(sys.argv[2])
             else:
                 test.extract(sys.argv[1])

@@ -6,13 +6,15 @@ import (
 	"encoding/json"
 	"io"
 	"net"
+	"path/filepath"
 	"time"
 )
 
 // CollectBoundOriginal is private to the gateway. Only the already authorized
 // order supplies the job. No URLs, prompts or account credentials are sent.
-func (s *Store) CollectBoundOriginal(ctx context.Context, r Request) error {
-	return s.collectBoundOriginal(ctx, r, "/run/muse/original.sock")
+func (s *Store) CollectBoundOriginal(ctx context.Context, r Request, controller string) error {
+	// Both sockets belong to the same private installation directory.
+	return s.collectBoundOriginal(ctx, r, filepath.Join(filepath.Dir(controller), "original.sock"))
 }
 
 func (s *Store) collectBoundOriginal(ctx context.Context, r Request, path string) error {

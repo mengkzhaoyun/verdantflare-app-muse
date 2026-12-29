@@ -7,10 +7,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/verdantflarehub/verdantflare-app-muse/internal/channel"
 	"github.com/verdantflarehub/verdantflare-app-muse/internal/core"
@@ -41,9 +44,52 @@ func TestRecoveryCredentials(t *testing.T) {
 }
 
 // Run against an order with a pinned browser receipt and real local originals.
-func checkRecoveryRoute(t *testing.T, db *core.Store, sc core.Scope, c Credentials, host channel.DesktopHost, proof string, call core.Call) {
+func checkRecoveryRoute(t *testing.T, db *core.Store, sc core.Scope, c Credentials, host channel.DesktopHost, proof string, call core.Call, profile string) int {
 	t.Helper()
-	socket := filepath.Join(t.TempDir(), "c.sock")
+	dir, err := os.MkdirTemp("", "muse-")
+	check(t, err)
+	defer os.RemoveAll(dir)
+	socket := filepath.Join(dir, "control.sock")
+	var reads atomic.Int32
+	if profile != "" {
+		ln, err := net.Listen("unix", filepath.Join(dir, "original.sock"))
+		check(t, err)
+		done := make(chan error, 1)
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+		go func() {
+			for {
+				conn, e := ln.Accept()
+				if e != nil {
+					done <- nil
+					return
+				}
+				if reads.Add(1) != 1 {
+					conn.Close()
+					continue
+				}
+				conn.SetDeadline(time.Now().Add(50 * time.Second))
+				cmd := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "../../clients/browser/test_muse_original.py", "recover", string(call.Media), profile)
+				cmd.Stdin, cmd.Stdout, cmd.Stderr = conn, conn, os.Stderr
+				cmd.WaitDelay = 3 * time.Second
+				e = cmd.Run()
+				conn.Close()
+				if e != nil {
+					done <- e
+					return
+				}
+			}
+		}()
+		defer func() {
+			ln.Close()
+			defer cancel()
+			if e := <-done; e != nil {
+				t.Error(e)
+			}
+			if reads.Load() != 1 {
+				t.Errorf("original connections %d", reads.Load())
+			}
+		}()
+	}
 	listener, err := net.Listen("unix", socket)
 	check(t, err)
 	const sid = "abcdefff-0000-4000-8000-000000000001"
@@ -117,10 +163,14 @@ func checkRecoveryRoute(t *testing.T, db *core.Store, sc core.Scope, c Credentia
 	if post("manual") != 409 || queries != 1 {
 		t.Fatal("duplicate request")
 	}
+	if post("already-collected") != 204 || queries != 2 {
+		t.Fatal("completed order lookup")
+	}
 	restarted := &desktopRecovery{account: call.Account, lookup: rec.lookup}
 	management, _, err = managedHandlers(db, sc, c, "", "", nil, socket, restarted)
 	check(t, err)
-	if invoke(management, "GET", "/v1/desktop", c.Management, "refresh", "") != 200 || post("after-restart") != 409 || queries != 1 {
+	if invoke(management, "GET", "/v1/desktop", c.Management, "refresh", "") != 200 || post("after-restart") != 409 || queries != 2 {
 		t.Fatal("refresh or restart restored authority")
 	}
+	return int(reads.Load())
 }

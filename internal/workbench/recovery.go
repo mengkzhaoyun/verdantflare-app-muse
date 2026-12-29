@@ -54,8 +54,8 @@ func ManagedWithRecovery(db *core.Store, sc core.Scope, c Credentials, imageBudg
 	return managedHandlers(db, sc, c, imageBudget, videoBudget, nil, socket, &desktopRecovery{account: cfg.Account, lookup: lookup})
 }
 
-func (d *desktopRecovery) verified(ctx context.Context, db *core.Store, sc core.Scope, id, proof string) {
-	q, err := channel.NewTextRecovery(ctx, db, sc, d.account, proof, d.lookup)
+func (d *desktopRecovery) verified(ctx context.Context, db *core.Store, sc core.Scope, id, proof, socket string) {
+	q, err := channel.NewTextRecovery(ctx, db, sc, d.account, proof, socket, d.lookup)
 	if err != nil {
 		d.session.Store(nil)
 		return

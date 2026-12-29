@@ -165,7 +165,7 @@ func desktopControllerRoutes(mux *http.ServeMux, sc core.Scope, socket string, d
 					id := reply.VerificationID
 					acknowledged.Store(&id)
 					if recovery != nil && (act == "check" || act == "confirm") {
-						recovery.verified(r.Context(), db, sc, id, reply.Proof)
+						recovery.verified(r.Context(), db, sc, id, reply.Proof, socket)
 					}
 				}
 			}
