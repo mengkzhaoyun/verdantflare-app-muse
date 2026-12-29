@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from muse_composer import ComposerStopped
-from muse_input import text_loader
+from muse_input import installed_submission, text_loader
 
 
 class InputTest(unittest.TestCase):
@@ -63,3 +63,53 @@ class InputTest(unittest.TestCase):
         with self.assertRaises(ComposerStopped):
             self.load(media="video", account="account", task_id="task", key="key", digest="a"*64)
         self.connection.assert_not_called()
+
+
+class InstallationTests(unittest.TestCase):
+    def setUp(self):
+        self.env = dict(MUSE_ORG="org", MUSE_USER="owner", MUSE_PROJECT="project", MUSE_ACCOUNT="account",
+                        MUSE_IMAGE_INPUT_ORIGIN="https://image", MUSE_IMAGE_INPUT_TOKEN="i"*32,
+                        MUSE_VIDEO_INPUT_ORIGIN="https://video", MUSE_VIDEO_INPUT_TOKEN="v"*32)
+
+    def test_no_submission_from_configuration_alone(self):
+        with patch.dict("os.environ", self.env, clear=True) as env:
+            self.assertIsNone(installed_submission())
+            self.assertFalse(any("_INPUT_" in key for key in env))
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertIsNone(installed_submission(observe=lambda: None))
+
+    def test_partial_and_shared_credentials_rejected(self):
+        for changes in (dict(MUSE_ACCOUNT=""), dict(MUSE_IMAGE_INPUT_ORIGIN=""),
+                        dict(MUSE_VIDEO_INPUT_TOKEN=""), dict(MUSE_VIDEO_INPUT_TOKEN="i"*32),
+                        dict(MUSE_VIDEO_LOOKUP_TOKEN="i"*32), dict(MUSE_IMAGE_FRAME_TOKEN="v"*32),
+                        dict(MUSE_VIDEO_TOKEN="v"*32), dict(IMAGE_PROJECT_SERVICE_TOKEN="v"*32),
+                        dict(MUSE_MANAGEMENT_TOKEN="i"*32), dict(MUSE_IMAGE_INPUT_ORIGIN="http://image")):
+            with patch.dict("os.environ", {**self.env, **changes}, clear=True) as env:
+                with self.assertRaises(ValueError):
+                    installed_submission(observe=lambda: None)
+                self.assertFalse(any("_INPUT_" in key for key in env))
+
+    def test_domain_selection_is_fixed_before_opening_the_socket(self):
+        with patch.dict("os.environ", self.env, clear=True) as env, patch("muse_dispatch.serve_submission") as serve:
+            with patch("muse_input.text_loader", side_effect=lambda **cfg: lambda **query: cfg):
+                observer = lambda: None
+                submit = installed_submission(observe=observer)
+            self.assertFalse(any("_INPUT_" in key for key in env))
+            env["MUSE_VIDEO_INPUT_ORIGIN"] = "https://other"
+            submit(None, None, None)
+            self.assertIs(serve.call_args.kwargs["observe"], observer)
+            load = serve.call_args.kwargs["load"]
+            for domain in ("image", "video"):
+                self.assertEqual(load(media=domain), dict(media=domain, origin="https://"+domain,
+                                 token=domain[0]*32, organization="org", user="owner",
+                                 project="project", account="account"))
+            with self.assertRaises(ComposerStopped):
+                load(media="other")
+
+    def test_image_only_never_falls_back_for_video(self):
+        del self.env["MUSE_VIDEO_INPUT_TOKEN"], self.env["MUSE_VIDEO_INPUT_ORIGIN"]
+        with patch.dict("os.environ", self.env, clear=True), patch("muse_dispatch.serve_submission") as serve:
+            installed_submission(observe=lambda: None)(None, None, None)
+            load = serve.call_args.kwargs["load"]
+            with self.assertRaises(ComposerStopped):
+                load(media="video")

@@ -104,18 +104,20 @@ def run(pw, root, media):
             payload["message"] = "请以第一张附件图片为首帧生成一段视频。画面比例 16:9。时长 5 秒。\nprivate lake"
         with patch.object(Viewer, "launch", launch):
             if recovering:
-                from muse_dispatch import serve_submission
+                from muse_input import installed_submission
                 owner.close()
                 owner.online = True
                 owner.verification_id = "abcdefff-0000-4000-8000-000000000003"
                 owner.revision = "abcdefff-0000-4000-8000-000000000002"
 
-                from muse_input import text_loader
                 cfg = json.loads(os.environ.pop("TEST_INPUT_READER"))
-                load = text_loader(organization=org, user=user, project=project,
-                                   account=account, media=media, **cfg)
-
-                serve_submission(owner, sys.stdin.buffer, sys.stdout.buffer, load=load, observe=observe)
+                prefix = "MUSE_" + media.upper() + "_INPUT_"
+                os.environ.update(MUSE_ORG=org, MUSE_USER=user, MUSE_PROJECT=project, MUSE_ACCOUNT=account)
+                os.environ[prefix + "ORIGIN"] = cfg["origin"]
+                os.environ[prefix + "TOKEN"] = cfg["token"]
+                submit = installed_submission(observe=observe)
+                assert prefix + "TOKEN" not in os.environ
+                submit(owner, sys.stdin.buffer, sys.stdout.buffer)
             else:
                 dispatch_stored(owner, journal, store, media=media, scope=scope_obj, account=account,
                                 task_id=sys.argv[4], observe=observe, stream=DesktopStream(sys.stdin, sys.stdout))

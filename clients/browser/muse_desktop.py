@@ -469,6 +469,9 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     sys.modules["muse_desktop"] = sys.modules[__name__]
     from muse_dispatch import serve_original
+    from muse_input import installed_submission
+    # No live response adapter yet. Configuration alone must never enable clicks.
+    submit = installed_submission()
     os.umask(0o077)
     os.environ.update(HOME="/tmp", DISPLAY=":1")
     CONTROL.unlink(missing_ok=True)
@@ -476,7 +479,7 @@ if __name__ == "__main__":
     with socketserver.UnixStreamServer(str(CONTROL), Request) as server:
         server.timeout = 2
         server.owner = Controller(Path("/profiles"), Viewer())
-        with private_workers(server.owner, serve_original):
+        with private_workers(server.owner, serve_original, submit=submit):
             try:
                 while True:
                     server.handle_request()

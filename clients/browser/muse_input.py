@@ -110,3 +110,43 @@ def text_loader(*, organization, user, project, account, media, origin, token):
             raise ComposerStopped("input_unavailable") from None
 
     return load
+
+
+def installed_submission(*, observe=None):
+    """Consume installation credentials before starting any desktop subprocess."""
+    env = os.environ
+    settings = {}
+    for media in ("image", "video"):
+        prefix = "MUSE_" + media.upper() + "_INPUT_"
+        origin, token = env.pop(prefix + "ORIGIN", ""), env.pop(prefix + "TOKEN", "")
+        if origin or token:
+            settings[media] = (origin, token)
+    if not settings or observe is None:
+        return None
+    if not callable(observe):
+        raise ValueError("invalid_submission_observer")
+
+    from muse_dispatch import serve_submission
+    reserved = {env.get(key) for key in ("MUSE_MANAGEMENT_TOKEN", "MUSE_CATALOG_PASSWORD", "ETCD_PASSWORD",
+                                         "IMAGE_PROJECT_SERVICE_TOKEN", "VIDEO_PROJECT_SERVICE_TOKEN")}
+    for domain in ("IMAGE", "VIDEO"):
+        for role in ("TOKEN", "LOOKUP_TOKEN", "BUDGET_TOKEN", "FRAME_TOKEN", "COLLECT_TOKEN"):
+            reserved.add(env.get("MUSE_" + domain + "_" + role))
+    readers = {}
+    for media, (origin, token) in settings.items():
+        if not origin or not token or token in reserved:
+            raise ValueError("invalid_input_credentials")
+        reserved.add(token)
+        readers[media] = text_loader(organization=env.get("MUSE_ORG", ""), user=env.get("MUSE_USER", ""),
+                                     project=env.get("MUSE_PROJECT", ""), account=env.get("MUSE_ACCOUNT", ""),
+                                     media=media, origin=origin, token=token)
+
+    def load(*, media, **query):
+        if media not in readers:
+            raise ComposerStopped("input_unavailable")
+        return readers[media](media=media, **query)
+
+    def submit(owner, source, sink):
+        return serve_submission(owner, source, sink, load=load, observe=observe)
+
+    return submit
