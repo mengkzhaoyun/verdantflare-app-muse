@@ -240,7 +240,7 @@ def check(domain):
         return receipt["call_id"]
 
 
-if cfg["phase"] == "serve-image":
+if cfg["phase"] in ("serve-image", "serve-original"):
     import socket
     import threading
     import time
@@ -257,6 +257,22 @@ if cfg["phase"] == "serve-image":
     reader = TextIntentReader(IntentReader(work / "host.db"), _ImageReader(work / "image.db"),
                               scope=owner, media="image", account="project-account",
                               token="i"*32, authorized=authorized)
+    if cfg["phase"] == "serve-original":
+        from contextlib import contextmanager
+        from muse_lookup import ProjectOriginalReader
+
+        @contextmanager
+        def studio(scope):
+            assert scope == sc
+            lake, gold = fixture_for("image"), fixture_for("video")
+            with lake.reader() as first, gold.reader() as second:
+                read = first.read
+                first.read = lambda pin, purpose: (second.read if pin == gold.pin else read)(pin, purpose=purpose)
+                yield first
+
+        reader = ProjectOriginalReader(IntentReader(work / "host.db"), _ImageReader(work / "image.db"),
+                                       scope=owner, media="image", account="project-account",
+                                       token="o"*32, authorized=authorized, studio=studio)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         server = uvicorn.Server(uvicorn.Config(reader, access_log=False, lifespan="off",

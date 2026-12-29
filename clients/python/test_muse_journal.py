@@ -99,6 +99,47 @@ class ProjectJournalTest(unittest.TestCase):
         with self.assertRaises(ProjectMismatch):
             reader._read(raw)
 
+    def test_original_requires_pinned_index_and_live_grant_after_download(self):
+        from contextlib import nullcontext
+        from io import BytesIO
+        from muse_lookup import ProjectOriginalReader
+        scope = TextScope(self.scope.organization_id, self.scope.user_id, self.scope.project_id)
+        self.record.status, self.record.phase, self.record.artifact_id = "queued", "", None
+        orders = Mock(media="image")
+        orders.recover.return_value = self.queued
+        self.host.dispatch(self.store, orders, lambda *a, **kw: self.queued, task="task", **self.scope_args)
+        auth = Mock(return_value=True)
+        studio = Mock(scope=self.scope)
+        reader = ProjectOriginalReader(self.host, self.store, scope=scope, media="image",
+                                       account="account", token="o"*32, authorized=auth,
+                                       studio=lambda sc: nullcontext(studio))
+        query = [*reader.prefix, "task", "key", self.expected["input_sha256"], "edit",
+                 self.scope.revision_id, "0", self.pin.artifact_id, self.pin.sha256]
+        raw = json.dumps(query).encode()
+        for i, value in ((0, "project-input-v1"), (9, "reference"), (11, "1"), (11, "-1"),
+                         (11, "00"), (12, "other"), (13, "2"*64)):
+            fields = query.copy()
+            fields[i] = value
+            with self.assertRaises((ValueError, IndexError)):
+                reader._read(json.dumps(fields).encode())
+        studio.read.assert_not_called()
+        stream = BytesIO(b"x"*self.pin.size)
+        studio.read.return_value = stream
+        auth.side_effect = [True, True, False]
+        with self.assertRaises(ValueError):
+            reader._read(raw)
+        studio.read.assert_called_once_with(self.pin, purpose="edit")
+        self.assertTrue(stream.closed)
+        auth.side_effect = None
+
+        def cancel(*args, **kwargs):
+            self.record.status = "canceled"
+            return BytesIO(b"x"*self.pin.size)
+
+        studio.read.side_effect = cancel
+        with self.assertRaises(ValueError):
+            reader._read(raw)
+
     def test_private_project_input(self):
         from muse_lookup import TextInputReader
         from muse_project import project_pins

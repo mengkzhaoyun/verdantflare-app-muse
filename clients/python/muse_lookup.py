@@ -9,6 +9,7 @@ from muse_task import TextScope
 
 
 class TextIntentReader:
+    content_type = b"application/json"
     path = "/internal/muse/text-intent"
     version = "text-v1"
 
@@ -88,9 +89,21 @@ class TextIntentReader:
         except Exception:
             # Never reveal which owner, record or underlying service was missing.
             pass
-        await send(dict(type="http.response.start", status=status,
-                        headers=[(b"content-type", b"application/json"), (b"cache-control", b"no-store")]))
-        await send(dict(type="http.response.body", body=body))
+        headers = [(b"content-type", self.content_type), (b"cache-control", b"no-store")]
+        if isinstance(body, bytes):
+            await send(dict(type="http.response.start", status=status, headers=headers))
+            await send(dict(type="http.response.body", body=body))
+            return
+        stream, size = body
+        with stream:
+            headers.append((b"content-length", str(size).encode("ascii")))
+            await send(dict(type="http.response.start", status=status, headers=headers))
+            while size:
+                chunk = await asyncio.to_thread(stream.read, min(size, 512 * 1024))
+                if not chunk:
+                    raise RuntimeError("incomplete_original")
+                size -= len(chunk)
+                await send(dict(type="http.response.body", body=chunk, more_body=bool(size)))
 
 
 class TextInputReader(TextIntentReader):
@@ -98,8 +111,7 @@ class TextInputReader(TextIntentReader):
     path = "/internal/muse/text-input"
     version = "input-v1"
 
-    def _read(self, raw):
-        identity = json.loads(raw.decode("utf-8"))
+    def _load(self, identity):
         if not isinstance(identity, list):
             raise ValueError
         frame = (self.media == "video" and len(identity) == 10
@@ -144,11 +156,54 @@ class TextInputReader(TextIntentReader):
         if current.binding() != binding:
             raise ValueError
         self.journal.require_submission(current)
+        return current
+
+    def _read(self, raw):
+        identity = json.loads(raw.decode("utf-8"))
+        current = self._load(identity)
         body = json.dumps([identity, current.arguments()["parameters"]], ensure_ascii=False,
                           separators=(",", ":"), allow_nan=False).encode()
         if len(body) > 65536:
             raise ValueError
         return body
+
+
+class ProjectOriginalReader(TextInputReader):
+    """Gateway-only download by original order and ordered attachment index."""
+    path = "/internal/muse/project-original"
+    version = "project-original-v1"
+    content_type = b"application/octet-stream"
+
+    def __init__(self, *args, studio, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.media != "image" or not callable(studio):
+            raise ValueError("invalid_original_reader")
+        self.studio = studio
+
+    def _read(self, raw):
+        fields = json.loads(raw.decode("utf-8"))
+        if (not isinstance(fields, list) or len(fields) != 14 or fields[:6] != self.prefix
+                or not isinstance(fields[11], str) or not re.fullmatch(r"0|[1-9][0-9]*", fields[11])):
+            raise ValueError
+        identity = ["project-input-v1", *fields[1:11]]
+        task = self._load(identity)
+        pins = ((task.pin,) if task.pin else ()) + task.references
+        index = int(fields[11])
+        pin = pins[index]
+        if fields[12:] != [pin.artifact_id, pin.sha256] or pin.size > 256 << 20:
+            raise ValueError
+        with self.studio(task.scope) as reader:
+            if reader.scope != task.scope:
+                raise ValueError
+            purpose = "edit" if task.pin and index == 0 else "reference"
+            stream = reader.read(pin, purpose=purpose)
+        try:
+            if self._load(identity).binding() != task.binding():
+                raise ValueError
+            return stream, pin.size
+        except BaseException:
+            stream.close()
+            raise
 
 
 class ImageFrameReader(TextIntentReader):

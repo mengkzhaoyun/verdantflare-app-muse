@@ -26,7 +26,7 @@ def _config(media, role):
     credentials = [domain + "_PROJECT_SERVICE_TOKEN", "MUSE_MANAGEMENT_TOKEN"]
     for other in ("IMAGE", "VIDEO"):
         credentials.extend("MUSE_" + other + "_" + name
-                           for name in ("TOKEN", "LOOKUP_TOKEN", "BUDGET_TOKEN", "INPUT_TOKEN", "FRAME_TOKEN", "COLLECT_TOKEN"))
+                           for name in ("TOKEN", "LOOKUP_TOKEN", "BUDGET_TOKEN", "INPUT_TOKEN", "FRAME_TOKEN", "COLLECT_TOKEN", "ORIGINAL_TOKEN", "STUDIO_TOKEN"))
     if (not token or any(token == env.get(k) for k in credentials if k != key)
             or not env.get(domain + "_PROJECT_SERVICE_TOKEN")
             or not env.get(domain + "_PROJECT_SERVICE_URL")):
@@ -254,6 +254,21 @@ def video_input_reader():
     return _reader("video", submission=True)
 
 
+def image_original_reader():
+    from muse_lookup import ProjectOriginalReader
+    from muse_studio import StudioProjectReader
+    path, scope, account, token = _config("image", "ORIGINAL_TOKEN")
+    _, _, _, studio_token = _config("image", "STUDIO_TOKEN")
+    endpoint = os.environ["MUSE_IMAGE_STUDIO_ENDPOINT"]
+    store, authorized = _domain("image", scope, account, readonly=True)
+
+    def studio(revision):
+        return StudioProjectReader(endpoint, studio_token, revision)
+
+    return ProjectOriginalReader(IntentReader(path), store, scope=scope, media="image", account=account,
+                                 token=token, authorized=authorized, studio=studio)
+
+
 def image_frame_reader():
     return _reader("image", frame=True)
 
@@ -298,13 +313,15 @@ def private_server(media, role, port):
     routes = {
         ("image", "lookup"): image_reader, ("video", "lookup"): video_reader,
         ("image", "input"): image_input_reader, ("video", "input"): video_input_reader,
-        ("image", "frame"): image_frame_reader,
+        ("image", "frame"): image_frame_reader, ("image", "original"): image_original_reader,
     }
     factory = routes.get((media, role))
     if factory is None or type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("invalid_private_reader")
     own = f"MUSE_{media.upper()}_{role.upper()}_TOKEN"
     for name, value in os.environ.items():
+        if (media, role, name) == ("image", "original", "MUSE_IMAGE_STUDIO_TOKEN"):
+            continue
         if not value or name == own:
             continue
         if ((name.startswith("MUSE_") and name.endswith("_TOKEN"))
@@ -320,7 +337,7 @@ def private_server(media, role, port):
 if __name__ == "__main__":
     import sys
     if len(sys.argv) != 4 or not sys.argv[3].isascii() or not sys.argv[3].isdigit():
-        raise SystemExit("usage: python -m muse_installation image|video lookup|input|frame PORT")
+        raise SystemExit("usage: python -m muse_installation image|video lookup|input|frame|original PORT")
     try:
         server = private_server(sys.argv[1], sys.argv[2], int(sys.argv[3]))
     except Exception:

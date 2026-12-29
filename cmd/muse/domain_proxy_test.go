@@ -34,6 +34,11 @@ func TestDomainProxyConfiguration(t *testing.T) {
 	if _, err := domainproxy.New(get); err != nil {
 		t.Fatal(err)
 	}
+	cfg["MUSE_PROXY_ORIGINAL_PORT"] = "9003"
+	if _, err := domainproxy.New(get); err == nil {
+		t.Fatal("video exposed project originals")
+	}
+	delete(cfg, "MUSE_PROXY_ORIGINAL_PORT")
 	cfg["MUSE_PROXY_FRAME_PORT"] = "9003"
 	if _, err := domainproxy.New(get); err == nil {
 		t.Fatal("video exposed image frame")

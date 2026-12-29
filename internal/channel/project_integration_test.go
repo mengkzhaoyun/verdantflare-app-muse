@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"github.com/verdantflarehub/verdantflare-app-muse/internal/domainproxy"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -68,24 +70,46 @@ func runProjectLoopback(t *testing.T, mode string) {
 		}
 		must(t, h.Store.SetGrant(ctx, scope.Org, "project-account", m, true))
 	}
-	cmd := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "testdata/project.py")
-	stdin, err := cmd.StdinPipe()
-	must(t, err)
-	stdout, err := cmd.StdoutPipe()
-	must(t, err)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	must(t, cmd.Start())
+	var stops []func()
 	defer func() {
-		stdin.Close()
-		if err := cmd.Wait(); err != nil {
-			t.Errorf("Image reader: %v %s", err, stderr.String())
+		for _, stop := range stops {
+			stop()
 		}
 	}()
-	must(t, json.NewEncoder(stdin).Encode(map[string]any{"phase": "serve-image", "root": root, "work": work, "tasks": tasks}))
-	line, err := bufio.NewReader(stdout).ReadString('\n')
+	startReader := func(phase string) string {
+		cmd := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "testdata/project.py")
+		stdin, err := cmd.StdinPipe()
+		must(t, err)
+		stdout, err := cmd.StdoutPipe()
+		must(t, err)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		must(t, cmd.Start())
+		stops = append(stops, func() {
+			stdin.Close()
+			if err := cmd.Wait(); err != nil {
+				t.Errorf("Image reader: %v %s", err, stderr.String())
+			}
+		})
+		must(t, json.NewEncoder(stdin).Encode(map[string]any{"phase": phase, "fixtures": fixtures, "root": root, "work": work, "tasks": tasks}))
+		line, err := bufio.NewReader(stdout).ReadString('\n')
+		must(t, err)
+		return strings.TrimSpace(line)
+	}
+	binding := TextReaderBinding{startReader("serve-image"), strings.Repeat("i", 32)}
+	origin := startReader("serve-original")
+	cfg := map[string]string{"MUSE_PROXY_DOMAIN": "image", "MUSE_PROXY_PORT": "8443", "MUSE_PROXY_ORIGINAL_PORT": strings.TrimPrefix(origin, "http://127.0.0.1:")}
+	proxy, err := domainproxy.New(func(key string) string { return cfg[key] })
 	must(t, err)
-	binding := TextReaderBinding{strings.TrimSpace(line), strings.Repeat("i", 32)}
+	tls := httptest.NewTLSServer(proxy)
+	defer tls.Close()
+	trust := filepath.Join(work, "original.pem")
+	must(t, os.WriteFile(trust, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tls.Certificate().Raw}), 0600))
+	prior := os.Getenv("MUSE_DOMAIN_CA_FILE")
+	t.Setenv("MUSE_DOMAIN_CA_FILE", trust)
+	readOriginal, err := NewProjectOriginalReader(scope, "project-account", TextReaderBinding{tls.URL, strings.Repeat("o", 32)})
+	must(t, err)
+	t.Setenv("MUSE_DOMAIN_CA_FILE", prior)
 	lookup, err := NewProjectImageLookup(scope, "project-account", binding)
 	must(t, err)
 	actor := Principal{scope, core.Image}
@@ -176,6 +200,19 @@ func runProjectLoopback(t *testing.T, mode string) {
 				t.Fatal("reordered inputs accepted")
 			}
 			data = nil
+		}
+		if p.Media == core.Image && req.Import != nil {
+			original, ordered, err := readOriginal(ctx, req)
+			must(t, err)
+			if !bytes.Equal(original, data) || !reflect.DeepEqual(ordered, refs) {
+				t.Fatal("project bytes or order changed")
+			}
+			data, refs = original, ordered
+			wrong := req
+			wrong.Key = "another"
+			if _, _, err = readOriginal(ctx, wrong); err == nil {
+				t.Fatal("other order read original")
+			}
 		}
 		output, mime := "I4-gold.webp", "image/webp"
 		if p.Media == core.Video {

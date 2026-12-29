@@ -96,7 +96,7 @@ type ProjectImageHost struct {
 // must be live policy checks, never flags from the MCP request or desktop UI.
 type SubmissionConfig struct {
 	RecoveryConfig
-	Projects     *ProjectImageHost
+	Projects     channel.TextReaderBinding
 	Registration func(channel.Principal) channel.DesktopRegistration
 	Allowed      func(channel.Principal, string, string) bool
 }
@@ -119,13 +119,17 @@ func managedSubmission(db *core.Store, sc core.Scope, c Credentials, ib, vb stri
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if cfg.Projects != nil {
-		projects := *cfg.Projects
+	var projects *ProjectImageHost
+	if cfg.Projects != (channel.TextReaderBinding{}) {
+		read, e := channel.NewProjectOriginalReader(sc, cfg.Account, cfg.Projects)
+		if e != nil {
+			return nil, nil, nil, e
+		}
+		projects = &ProjectImageHost{Read: read}
 		imageLookup, e := channel.NewProjectImageLookup(sc, cfg.Account, cfg.Readers[core.Image])
-		if e != nil || projects.Read == nil {
+		if e != nil {
 			return nil, nil, nil, core.ErrInvalid
 		}
-		cfg.Projects = &projects
 		fallback := lookup
 		lookup = func(ctx context.Context, p channel.Principal, id string) (channel.ProjectTask, error) {
 			if p.Media != core.Image {
@@ -145,6 +149,17 @@ func managedSubmission(db *core.Store, sc core.Scope, c Credentials, ib, vb stri
 		reserved[b.Token] = true
 	}
 	host := channel.DesktopHost{Account: cfg.Account, Registration: cfg.Registration, Lookup: lookup}
+	if projects != nil {
+		if reserved[cfg.Projects.Token] {
+			return nil, nil, nil, core.ErrInvalid
+		}
+		for _, b := range cfg.Collectors {
+			if b.Token == cfg.Projects.Token {
+				return nil, nil, nil, core.ErrInvalid
+			}
+		}
+		reserved[cfg.Projects.Token] = true
+	}
 	if cfg.Frame != (channel.TextReaderBinding{}) {
 		if _, ok := cfg.Readers[core.Video]; !ok || reserved[cfg.Frame.Token] {
 			return nil, nil, nil, core.ErrInvalid
@@ -162,7 +177,7 @@ func managedSubmission(db *core.Store, sc core.Scope, c Credentials, ib, vb stri
 		d.frame = &channel.DesktopHost{Account: cfg.Account, Lookup: lookup, Frame: host.Frame}
 	}
 	if cfg.Discovery != nil {
-		if err := d.bindDiscovery(sc, cfg.RecoveryConfig, c.Management, c.Image, c.Video, ib, vb, cfg.Frame.Token); err != nil {
+		if err := d.bindDiscovery(sc, cfg.RecoveryConfig, c.Management, c.Image, c.Video, ib, vb, cfg.Frame.Token, cfg.Projects.Token); err != nil {
 			return nil, nil, nil, err
 		}
 		host.Registration = d.registration
@@ -179,7 +194,7 @@ func managedSubmission(db *core.Store, sc core.Scope, c Credentials, ib, vb stri
 			if status != http.StatusOK || d.session.Load() != s {
 				return nil, nil, nil, core.ErrAccess
 			}
-			sender := desktopSender{projects: cfg.Projects, controller: socket, scope: sc, account: cfg.Account, verification: s.verification, revision: revision}
+			sender := desktopSender{projects: projects, controller: socket, scope: sc, account: cfg.Account, verification: s.verification, revision: revision}
 			return sender.open(ctx, r)
 		}
 		q, e := channel.NewDesktopQueue(ctx, db, sc, proof, h)

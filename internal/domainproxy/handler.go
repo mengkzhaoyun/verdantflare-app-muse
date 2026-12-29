@@ -35,13 +35,13 @@ func New(get func(string) string) (http.Handler, error) {
 	seen := map[string]bool{port: true}
 	targets := map[string]string{}
 	for role, path := range map[string]string{
-		"LOOKUP": "text-intent", "INPUT": "text-input", "FRAME": "image-frame", "COLLECT": "collect",
+		"LOOKUP": "text-intent", "INPUT": "text-input", "FRAME": "image-frame", "ORIGINAL": "project-original", "COLLECT": "collect",
 	} {
 		p := get("MUSE_PROXY_" + role + "_PORT")
 		if p == "" {
 			continue
 		}
-		if !proxyPort(p) || seen[p] || (role == "FRAME" && domain != "image") {
+		if !proxyPort(p) || seen[p] || ((role == "FRAME" || role == "ORIGINAL") && domain != "image") {
 			return nil, errProxy
 		}
 		seen[p] = true
@@ -60,6 +60,7 @@ func New(get func(string) string) (http.Handler, error) {
 func (p *domainProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	target, ok := p.targets[r.RequestURI]
+	original := r.RequestURI == "/internal/muse/project-original"
 	collect := r.RequestURI == "/internal/muse/collect"
 	if !ok || r.TLS == nil || r.Method != "POST" || len(r.Header.Values("Authorization")) != 1 ||
 		!proxyBearer.MatchString(r.Header.Get("Authorization")) ||
@@ -69,6 +70,9 @@ func (p *domainProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	timeout, limit := 5*time.Second, int64(2048)
+	if original {
+		timeout = 3 * time.Minute
+	}
 	if collect {
 		timeout, limit = 3*time.Minute, 512
 	}
@@ -115,7 +119,15 @@ func (p *domainProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case 200:
-		if !collect && slices.Equal(res.Header.Values("Content-Type"), []string{"application/json"}) {
+		if original && res.ContentLength > 0 && res.ContentLength <= 256<<20 && slices.Equal(res.Header.Values("Content-Type"), []string{"application/octet-stream"}) {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Length", strconv.FormatInt(res.ContentLength, 10))
+			if _, err := io.CopyN(w, res.Body, res.ContentLength); err != nil {
+				panic(http.ErrAbortHandler)
+			}
+			return
+		}
+		if !collect && !original && slices.Equal(res.Header.Values("Content-Type"), []string{"application/json"}) {
 			body, e := io.ReadAll(io.LimitReader(res.Body, 65537))
 			if e == nil && len(body) > 0 && len(body) <= 65536 {
 				w.Header().Set("Content-Type", "application/json")
