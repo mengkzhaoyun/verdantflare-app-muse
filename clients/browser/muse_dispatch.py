@@ -225,8 +225,15 @@ def serve_submission(owner, source, sink, *, load, observe):
     if path.is_symlink() or path.exists():
         raise ComposerStopped("already_attempted")
     from muse_response import SubmissionReview
-    review = SubmissionReview(observe)
-    dispatch_task(owner, task, reload_task=reload_task, render=render_message,
+    # Use the same immutable input for observation and the composer. The
+    # adapter cannot infer this order from a page, a prior turn or a task ID.
+    message = render_message(task)
+
+    def listen(page):
+        return observe(page, media=media, message=message, frame_digest=frame_hash)
+
+    review = SubmissionReview(listen)
+    dispatch_task(owner, task, reload_task=reload_task, render=lambda _: message,
                   observe=review.subscribe, stream=DesktopStream(source, sink, binary=True), review=review)
 
 

@@ -59,7 +59,15 @@ def run(pw, root, media):
         viewer.track_account_link(viewer.browser.pages[0])
         viewer.home.goto(home)
 
-    def observe(page):
+    def observe(page, **order):
+        expected = payload
+        if recovering or first_frame:
+            expected = dict(media=order["media"], message=order["message"])
+            assert expected == payload
+            assert bool(order["frame_digest"]) == bool(first_frame or os.getenv("TEST_FRAME_CREATE"))
+            if first_frame:
+                assert order["frame_digest"] == digest
+
         def subscribe():
             page.evaluate("""media => send.addEventListener('click', () => {
               fetch('/__offline__', {method:'POST', body:JSON.stringify({media,message:field.value})});
@@ -73,7 +81,7 @@ def run(pw, root, media):
                     history.submitted_activity(media, trace)
                 return Trace(**res.json())
 
-            return observe_submission(page, lambda req: req.url == endpoint and req.post_data_json == payload,
+            return observe_submission(page, lambda req: req.url == endpoint and req.post_data_json == expected,
                                       decode, timeout=3000)
         return subscribe
 

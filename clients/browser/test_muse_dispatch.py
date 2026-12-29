@@ -62,9 +62,10 @@ class StoredDispatchTests(unittest.TestCase):
                                     session="", root=Path(tmp))
             (owner.root / scope).mkdir()
             load = Mock(return_value=task)
+            observe = Mock()
             def run(fields):
                 raw = json.dumps(fields).encode() + b"\n"
-                serve_submission(owner, io.BytesIO(raw), io.BytesIO(), load=load, observe=Mock())
+                serve_submission(owner, io.BytesIO(raw), io.BytesIO(), load=load, observe=observe)
             for index, value in [(0, "collect-v1"), (1, "0"*64), (2, revision), (3, verified), (4, "other")]:
                 changed = header.copy()
                 changed[index] = value
@@ -88,6 +89,38 @@ class StoredDispatchTests(unittest.TestCase):
             with self.assertRaisesRegex(ComposerStopped, "already_attempted"):
                 run(header)
             send.assert_not_called()
+
+    def test_private_observer_uses_exact_composer_input(self):
+        import threading
+        from muse_dispatch import serve_submission
+        for media, frame in (("image", None), ("video", None), ("video", "b"*64)):
+            task = source(media, "first_frame" if frame else "generate", aspect_ratio="16:9")
+            binding = task.binding()
+            binding.update(media=media, kind="task_output" if frame else "text", purpose=task.purpose)
+            binding["intent"]["schema_version"] = 1
+            if frame:
+                task.frame = SimpleNamespace(sha256=frame)
+            scope = _scope_id(binding["scope"])
+            verified = "abcdefff-0000-4000-8000-000000000003"
+            revision = "abcdefff-0000-4000-8000-000000000002"
+            header = ["submit-frame-v1" if frame else "submit-text-v1", scope, verified, revision,
+                      media, "account", "task", "key", "a"*64]
+            if frame:
+                header.append(frame)
+            with TemporaryDirectory() as tmp, patch("muse_dispatch.dispatch_task") as send:
+                owner = SimpleNamespace(scope=scope, gate=threading.Lock(), verification_id=verified,
+                                        revision=revision, checked=1, state="idle", online=True,
+                                        session="", root=Path(tmp))
+                (owner.root / scope).mkdir()
+                observe, page = Mock(), object()
+                serve_submission(owner, io.BytesIO(json.dumps(header).encode()+b"\n"), io.BytesIO(),
+                                 load=Mock(return_value=task), observe=observe)
+                args = send.call_args.kwargs
+                original = render_message(task)
+                task.arguments()["parameters"]["prompt"] = "replacement"
+                args["observe"](page)
+                observe.assert_called_once_with(page, media=media, message=original, frame_digest=frame)
+                self.assertEqual(args["render"](task), original)
 
     def test_original_requires_ledger_before_browser(self):
         from muse_dispatch import serve_original
