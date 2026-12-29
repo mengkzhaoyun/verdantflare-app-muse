@@ -20,8 +20,7 @@ class ManagedReader:
         self.result_with_info = orders.result_with_info
 
 
-@contextmanager
-def _orders(*, origin, token, media, scope):
+def _binding(origin, token, media, scope):
     """Use a trusted host-configured HTTPS origin or a local loopback process."""
     if not isinstance(origin, str) or not re.fullmatch(
             r"(?:https://[a-zA-Z0-9][a-zA-Z0-9.-]*|http://127[.]0[.]0[.]1)(?::[1-9][0-9]{0,4})?", origin):
@@ -36,6 +35,12 @@ def _orders(*, origin, token, media, scope):
                "X-User-Id": Orders._id(scope.user_id),
                "X-Project-Id": Orders._id(scope.project_id),
                "Accept-Encoding": "identity"}
+    return url, headers
+
+
+@contextmanager
+def _orders(*, origin, token, media, scope):
+    url, headers = _binding(origin, token, media, scope)
     with httpx.Client(base_url=url, headers=headers, follow_redirects=False, trust_env=False,
                       timeout=httpx.Timeout(30, connect=5)) as client:
         yield Orders(client, media)
@@ -74,3 +79,89 @@ def dispatch_managed(journal, store, *, origin, token, media, scope, account, ta
         receipt = journal.dispatch(store, orders, submit, scope=scope, account=account, task=task)
         check()
         return receipt
+
+
+class ManagedTextHost:
+    """One installation binding. Only the MCP process can supply the policy."""
+
+    def __init__(self, journal, *, scope, media, origin, token, account, allowed):
+        from muse_task import TextScope
+        if not isinstance(scope, TextScope) or media not in ("image", "video"):
+            raise ProjectMismatch("invalid_muse_binding")
+        _binding(origin, token, media, scope)
+        if not callable(allowed):
+            raise ProjectMismatch("invalid_muse_binding")
+        self.scope, self.media, self.account = scope, media, Orders._id(account)
+        self.journal, self.allowed = journal, allowed
+        self.origin, self.token = origin, token
+
+    def create(self, media, arguments, store, authorize):
+        """Admit one explicit text task. Do not coerce edits, references or extra options."""
+        from contextlib import nullcontext
+        scope = self.scope
+        image = media == "image"
+        selector = "engine" if image else "route"
+        fields = {"project_id", "prompt", "model", selector, "idempotency_key", "aspect_ratio"}
+        if not image:
+            fields.add("duration_seconds")
+        params = dict(arguments)
+        if (media != self.media or params.keys() - fields or params.get(selector) != "muse"
+                or params.get("project_id") != scope.project_id
+                or params.get("model") != "muse-" + media + "-2"
+                or not isinstance(params.get("prompt"), str) or not params["prompt"].strip()
+                or "\x00" in params["prompt"]):
+            raise ProjectMismatch("invalid_text_input")
+        key = Orders._id(params.pop("idempotency_key", None))
+        model = params["model"]
+        if image:
+            params.setdefault("aspect_ratio", "16:9")
+        else:
+            seconds = params.setdefault("duration_seconds", 5)
+            if type(seconds) is not int or seconds <= 0:
+                raise ProjectMismatch("invalid_duration")
+        if "aspect_ratio" in params and (not isinstance(params["aspect_ratio"], str)
+                or not re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*", params["aspect_ratio"])):
+            raise ProjectMismatch("invalid_aspect_ratio")
+        owner = dict(organization_id=scope.organization_id, user_id=scope.user_id)
+        args = dict(key=key, account=self.account, model=model, operation="generate", parameters=params)
+        digest = Orders._intent(task="pending", **args)["input_sha256"]
+
+        def permitted():
+            actor = authorize(scope.project_id)
+            return (isinstance(actor, dict) and all(actor.get(k) == v for k, v in owner.items())
+                    and self.allowed(scope, media, self.account, key, model, digest) is True)
+
+        if not permitted():
+            raise ProjectMismatch("project_access_denied")
+        with nullcontext() if image else store.exclusive():
+            if image:
+                existing = store.find_submission(scope.project_id, key)
+                record = store.create(scope.project_id, key, "muse", dict(params, channel_authority=owner), model)
+                task = record.task_id
+            else:
+                existing = store.find_idempotency(scope.project_id, key, unique=True)
+                if existing is not None and (existing.service != "muse" or existing.request != params
+                                             or existing.authority != owner or existing.input_digest != digest):
+                    raise ProjectMismatch("conflicting_original_intent")
+                record = existing or store.create(project_id=scope.project_id, idempotency_key=key,
+                                                  input_digest=digest, request=params, runtime_task_id=None,
+                                                  status="queued", authority=owner)
+                task = record.video_task_id
+        expected = Orders._intent(task=task, **args)
+        if existing is None:
+            self.journal.prepare(store, media=media, scope=scope, account=self.account, expected=expected)
+        else:
+            saved = self.journal.load(store, media=media, scope=scope, account=self.account, task=task)
+            if saved.binding()["intent"] != expected:
+                raise ProjectMismatch("conflicting_original_intent")
+
+        def check(sc, domain, account, task_id):
+            return (sc, domain, account, task_id) == (scope, media, self.account, task) and permitted()
+
+        dispatch_managed(self.journal, store, origin=self.origin, token=self.token, media=media,
+                         scope=scope, account=self.account, task=task, authorize=check)
+        current = store.get(task)
+        result = dict(task_id=task, project_id=scope.project_id, status=current.status)
+        if image:
+            return dict(result, engine="muse")
+        return dict(result, video_task_id=task, service="muse")

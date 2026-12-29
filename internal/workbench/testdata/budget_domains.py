@@ -37,6 +37,9 @@ fixed = "vfa1_00000000-0000-7000-8000-000000000001"
 image_budget.ENDPOINT = video_budget.ENDPOINT = cfg["url"] + "/v1/budget"
 
 
+revoked = set()
+
+
 async def check(domain, tool, **options):
     server, field = (images, "engine") if domain == "image" else (videos, "route")
     actor = dict(organization_id="org", user_id="member")
@@ -49,9 +52,13 @@ async def check(domain, tool, **options):
     if cfg["denied"]:
         assert result == {"error": {"code": "forbidden"}}
         return
+    if cfg["revoke"] and domain not in revoked:
+        revoked.add(domain)
+        assert result == {"error": {"code": "capability_not_supported", "field": "arguments.model"}}
+        return
     jsonschema.validate(result, schema)
     assert result["status"] == "unknown" and result["points"] is None
-    assert result["reason"] == ("rate_unknown" if domain in cfg["enabled"] else "estimate_unavailable")
+    assert result["reason"] == ("rate_unknown" if domain in cfg["enabled"] else "budget_catalog_empty")
     basis = result["basis"]
     assert basis[field] == "muse" and basis["model"] == args["model"]
     assert basis["aspect_ratio"] == args["aspect_ratio"]

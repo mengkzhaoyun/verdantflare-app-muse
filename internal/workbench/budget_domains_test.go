@@ -104,7 +104,7 @@ func TestDomainBudgetLoopback(t *testing.T) {
 			if phase == "swapped" {
 				ik, vk = vk, ik
 			}
-			input, err := json.Marshal(map[string]any{"root": root, "url": srv.URL, "image": ik, "video": vk, "enabled": enabled, "denied": denied, "wrong_project": phase == "wrong-project"})
+			input, err := json.Marshal(map[string]any{"root": root, "url": srv.URL, "image": ik, "video": vk, "enabled": enabled, "denied": denied, "wrong_project": phase == "wrong-project", "revoke": revoke})
 			must(err)
 			cmd := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "testdata/budget_domains.py")
 			cmd.Stdin = bytes.NewReader(input)
