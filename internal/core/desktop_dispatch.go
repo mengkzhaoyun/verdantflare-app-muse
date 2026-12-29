@@ -196,6 +196,7 @@ func (d *desktopSender) Submit(ctx context.Context, w WebsiteIntent, source []by
 		}
 	}
 	claimed := false
+	var staged WebsiteTrace
 	var receipt WebsiteAcceptance
 	for {
 		event, err := d.next(ctx, Unknown)
@@ -211,11 +212,22 @@ func (d *desktopSender) Submit(ctx context.Context, w WebsiteIntent, source []by
 		case len(event) == 1 && event[0] == "check":
 		case !claimed && slices.Equal(event, expected):
 			claimed = true
-		case claimed && len(event) == 5 && event[0] == "pin":
+		case claimed && len(event) == 5 && (event[0] == "stage" || event[0] == "pin"):
 			trace := WebsiteTrace{Thread: event[1], Message: event[2], Execution: event[3], Job: event[4]}
-			receipt = WebsiteAcceptance{WebsiteIntent: w, Job: trace.Job}
-			if err = pin(receipt, trace); err != nil {
+			candidate := WebsiteAcceptance{WebsiteIntent: w, Job: trace.Job}
+			if staged.Job != "" {
+				if event[0] != "pin" || staged != trace {
+					return WebsiteAcceptance{}, ErrConflict
+				}
+			} else if err = pin(candidate, trace); err != nil {
 				return WebsiteAcceptance{}, err
+			}
+			// A staged digest permits later reconciliation, never direct
+			// acceptance. The browser still owes a matching pin and done.
+			if event[0] == "stage" {
+				staged = trace
+			} else {
+				receipt = candidate
 			}
 		default:
 			return WebsiteAcceptance{}, ErrConflict

@@ -423,12 +423,16 @@ def dispatch_task(owner, task, *, reload_task, render, observe, stream,
         review.remember = remember
 
     def pin(trace):
-        # Keep the independent response even if page verification is interrupted.
-        # The ledger does not receive a pin until both sources agree.
+        # A slow page may outlive this connection. Persist the independent
+        # response on both sides, without declaring the order accepted.
+        fields = (trace.thread, trace.message, trace.execution, trace.job)
         _save_receipt(owner, task.media, binding, message, proof, trace)
-        if review is not None and not review.confirm(sender.page, task.media, trace, message, sender.check):
-            return False
-        return stream.exchange([proof, "pin", trace.thread, trace.message, trace.execution, trace.job])
+        if review is not None:
+            if stream.exchange([proof, "stage", *fields]) is not True:
+                return False
+            if not review.confirm(sender.page, task.media, trace, message, sender.check):
+                return False
+        return stream.exchange([proof, "pin", *fields])
 
     with managed_session(owner, scope_id, media=task.media, claim=claim, pin=pin,
                          observe=observe, check_account=check) as sender:

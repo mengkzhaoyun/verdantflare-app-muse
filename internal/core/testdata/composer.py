@@ -216,6 +216,24 @@ def run(pw, root, media):
                     submit(owner, sys.stdin.buffer, sys.stdout.buffer)
             else:
                 serve_submission(owner, sys.stdin.buffer, sys.stdout.buffer, load=load, observe=observe)
+        elif sys.argv[2] == "review-interrupted":
+            from muse_response import SubmissionReview
+            from muse_composer import AcceptanceUnknown
+            review = SubmissionReview(observe)
+            def interrupt(page, kind, receipt, text, active):
+                assert kind == media and receipt == trace and active()
+                raise ConnectionError("review interrupted")
+            with patch.object(review, "confirm", side_effect=interrupt) as confirm:
+                try:
+                    dispatch_task(owner, task, reload_task=lambda: task, observe=review.subscribe,
+                                  stream=TestStream(sys.stdin, sys.stdout), render=render_message, review=review)
+                except AcceptanceUnknown:
+                    pass
+                else:
+                    raise AssertionError("accepted before review")
+                confirm.assert_called_once()
+            assert stored_trace(owner, task, render_message(task), proof, expected_job=job) == trace
+            (root / "message.txt").write_text(requests[0].post_data_json["message"], encoding="utf8")
         else:
             dispatch_task(owner, task, reload_task=lambda: task, observe=observe,
                           stream=TestStream(sys.stdin, sys.stdout), render=render_message)
@@ -225,4 +243,6 @@ def run(pw, root, media):
 if __name__ == "__main__":
     with TemporaryDirectory() as folder, sync_playwright() as pw:
         root = Path(sys.argv[3]) / "desktop" if len(sys.argv) == 6 and sys.argv[5] == "recover" else Path(folder)
+        if sys.argv[2] == "review-interrupted":
+            root = Path(sys.argv[3])
         run(pw, root, sys.argv[1])

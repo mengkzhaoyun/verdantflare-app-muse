@@ -31,7 +31,7 @@ func TestComposerLedger(t *testing.T) {
 		t.Skip("requires Playwright")
 	}
 	for _, media := range []Media{Image, Video} {
-		modes := []string{"normal", "disconnect"}
+		modes := []string{"normal", "disconnect", "review-interrupted"}
 		if media == Video && os.Getenv("MUSE_LOCAL_FIXTURES") != "" {
 			modes = append(modes, "first-frame")
 		}
@@ -112,6 +112,10 @@ func TestComposerLedger(t *testing.T) {
 				run, cancel := context.WithTimeout(ctx, 40*time.Second)
 				defer cancel()
 				cmd := exec.CommandContext(run, "python", "-B", "-X", "utf8", "testdata/composer.py", string(media), mode)
+				profile := t.TempDir()
+				if mode == "review-interrupted" {
+					cmd.Args = append(cmd.Args, profile)
+				}
 				if r.Import != nil {
 					cmd.Args = append(cmd.Args, string(params))
 				}
@@ -160,7 +164,7 @@ func TestComposerLedger(t *testing.T) {
 				} else {
 					err = s.DispatchDesktop(run, r, nil, nil, pipe)
 				}
-				if mode != "disconnect" {
+				if mode != "disconnect" && mode != "review-interrupted" {
 					must(t, err)
 				} else {
 					expect(t, err, io.ErrUnexpectedEOF)
@@ -175,14 +179,18 @@ func TestComposerLedger(t *testing.T) {
 				if media == Video {
 					trace.Job = "00000000-0000-4000-8000-000000000003"
 				}
-				if mode == "disconnect" {
-					if c.State != Unknown {
+				if mode == "disconnect" || mode == "review-interrupted" {
+					if c.State != Unknown || c.Job != "" || c.Accepted != nil {
 						t.Fatal("lost claim")
 					}
 					b := c.Binding(r.Scope)
 					wrong := trace
 					wrong.Thread = "other"
 					expect(t, s.ReconcileReceipt(ctx, b, wrong), ErrConflict)
+					if mode == "review-interrupted" && os.Getenv("MUSE_LOCAL_FIXTURES") != "" {
+						recoverInterruptedReview(t, s, r, c, trace, profile)
+						return
+					}
 					must(t, s.ReconcileReceipt(ctx, b, trace))
 				}
 				c, err = s.ByKey(ctx, r.Scope, r.Key)
@@ -195,8 +203,66 @@ func TestComposerLedger(t *testing.T) {
 	}
 }
 
+// Use the same profile and receipt created before the interrupted page check.
+// Both recovery connections run in fresh browser processes with no submit socket.
+func recoverInterruptedReview(t *testing.T, db *Store, r Request, c Call, trace WebsiteTrace, profile string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	dir, err := os.MkdirTemp("", "review-")
+	must(t, err)
+	defer os.RemoveAll(dir)
+	ln, err := net.Listen("unix", filepath.Join(dir, "original.sock"))
+	must(t, err)
+	defer ln.Close()
+	done := make(chan error, 2)
+	go func() {
+		for range 2 {
+			conn, e := ln.Accept()
+			if e != nil {
+				done <- e
+				return
+			}
+			cmd := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "../../clients/browser/test_muse_original.py", "recover", string(r.Media), profile)
+			cmd.Stdin, cmd.Stdout, cmd.Stderr = conn, conn, os.Stderr
+			cmd.WaitDelay = 3 * time.Second
+			e = cmd.Run()
+			conn.Close()
+			done <- e
+			if e != nil {
+				return
+			}
+		}
+	}()
+	must(t, db.CollectBoundOriginal(ctx, r, filepath.Join(dir, "control.sock"), func(context.Context) error { return nil }))
+	for range 2 {
+		select {
+		case e := <-done:
+			must(t, e)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	recovered, err := db.ByKey(ctx, r.Scope, r.Key)
+	must(t, err)
+	if recovered.ID != c.ID || recovered.State != Succeeded || recovered.Job != trace.Job {
+		t.Fatal("incorrect original")
+	}
+	name := "I5-iceland.webp"
+	if r.Media == Video {
+		name = "V4-iceland-original.mp4"
+	}
+	want, err := os.ReadFile(filepath.Join(os.Getenv("MUSE_LOCAL_FIXTURES"), name))
+	must(t, err)
+	_, data, err := db.Read(ctx, r.Scope, c.ID, 0)
+	must(t, err)
+	if !bytes.Equal(data, want) {
+		t.Fatal("original changed")
+	}
+}
+
 func TestDesktopDispatchGuards(t *testing.T) {
-	for _, mode := range []string{"wrong-task", "wrong-media", "wrong-digest", "wrong-owner", "revoked", "cancel", "extra-file", "pin-before-claim", "wrong-final"} {
+	for _, mode := range []string{"wrong-task", "wrong-media", "wrong-digest", "wrong-owner", "revoked", "cancel", "extra-file", "pin-before-claim", "stage-before-claim", "stage-twice", "skip-pin", "different-pin", "revoke-staged", "wrong-final"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -259,6 +325,29 @@ func TestDesktopDispatchGuards(t *testing.T) {
 					send([]string{proof, "claim", r.InputHash, hash([]byte("other"))}, false)
 				case "pin-before-claim":
 					send(pin, false)
+				case "stage-before-claim", "stage-twice", "skip-pin", "different-pin", "revoke-staged":
+					stage := append([]string(nil), pin...)
+					stage[1] = "stage"
+					if mode == "stage-before-claim" {
+						send(stage, false)
+						break
+					}
+					send([]string{proof, "claim", r.InputHash}, true)
+					send(stage, true)
+					send([]string{proof, "check"}, true)
+					switch mode {
+					case "stage-twice":
+						send(stage, false)
+					case "skip-pin":
+						send([]string{proof, "done", job}, false)
+					case "different-pin":
+						pin[3] = "00000000-0000-4000-8000-000000000009"
+						send(pin, false)
+					case "revoke-staged":
+						must(t, s.SetGrant(ctx, r.Org, account, Image, false))
+						want = ErrAccess
+						send(pin, false)
+					}
 				case "wrong-final":
 					send([]string{proof, "claim", r.InputHash}, true)
 					send(pin, true)
