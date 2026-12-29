@@ -7,9 +7,9 @@ import unittest
 
 from playwright.sync_api import sync_playwright
 from muse_composer import ComposerStopped, Trace
-from muse_response import mounted_activity, video_detail
+from muse_response import mounted_activity, video_detail, image_publication
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
-from muse_original import measure_original, read_viewer, transfer_original, video_identifier
+from muse_original import measure_original, read_viewer, transfer_original, video_identifier, image_identifier
 
 
 class ViewerTests(unittest.TestCase):
@@ -42,7 +42,7 @@ class ViewerTests(unittest.TestCase):
             document.body.append(reply);
           }
           const button = document.body.appendChild(document.createElement('button'));
-          const id = 'activity_thread:00000000-0000-4000-8000-000000000004';
+          const id = 'activity_thread:00000000-0000-4000-8000-00000000000'+(image?'4':'6');
           const call = image ? job : 'call_'+'2'.repeat(32);
           const prefix = image ? 'ga-root-tool-' : 'ga-root-subagent-dispatch-';
           const step = {id:prefix+execution+'-'+call,kind:'tool_call',agent_id:'owner',
@@ -156,13 +156,45 @@ class ViewerTests(unittest.TestCase):
             }""", detail["path"])
             return trace, video_identifier(self.page, trace, "fixture prompt",
                                            current=lambda thread: thread == "thread"), data
-        def identify(element):
-            link = mounted_activity(self.page, media, trace, "fixture prompt",
-                                    current=lambda thread: thread == "thread")
-            if not link or link["status"] != "success":
-                return None
-            return trace if element.get_attribute("data-job") == job else None
-        return trace, identify, data
+        self.page.evaluate("""([execution,size]) => {
+          const el = document.querySelector('img'), filename='source.webp';
+          const path='workspace/imagine_media/'+filename, published='/private/imagine_media/'+filename;
+          const publication = {mimeType:'image/webp',publicationId:'publication',sizeBytes:size,path:published};
+          const item = {kind:'image',filename,publication};
+          el.__reactFiberTest = {memoizedProps:{item,path,pathBacked:true,src:el.currentSrc,imageRef:{}}};
+          const mount = (id,data) => {
+            const row=document.body.appendChild(document.createElement('section'));
+            row.dataset.messageId=id;
+            row.appendChild(document.createElement('span')).__reactFiberTest = {memoizedProps:{
+              msg:{id,messageId:id,role:'assistant',...data}}};
+          };
+          mount('response',{rootMessageExecutionId:execution,images:[{path,filename,mimeType:'image/webp'}]});
+          window.publishedImage = {path:published,mime:'image/webp',missing:false,byteLen:size,
+            publicationId:'publication',width:el.naturalWidth,height:el.naturalHeight};
+          mount('output',{presentations:[{kind:'image',hostMessageId:'output',
+            presentationMessageId:'output',presentationId:'presentation',data:{images:[publishedImage]}}]});
+        }""", [trace.execution, len(data)])
+        return trace, image_identifier(self.page, trace, "fixture prompt",
+                                       current=lambda thread: thread == "thread"), data
+
+    @unittest.skipUnless(os.environ.get("MUSE_LOCAL_FIXTURES"), "private archives")
+    def test_image_to_video_reference(self):
+        trace, _, data = self.mounted("image")
+        video = Trace("thread", "00000000-0000-4000-8000-000000000007",
+                      "00000000-0000-4000-8000-000000000008", "00000000-0000-4000-8000-000000000009")
+        self.activity("video", video)
+        def lookup():
+            return image_publication(self.page, trace, "fixture prompt", current=lambda _: True,
+                                     video=(video, "fixture prompt"))
+        self.assertIsNone(lookup())
+        self.page.evaluate("""id => {
+          const el=[...document.querySelectorAll('section')].find(e=>e.dataset.messageId===id);
+          const msg=el.firstChild.__reactFiberTest.memoizedProps.msg;
+          msg.replyToTarget={type:'presentation',presentationEventId:'output'};
+        }""", video.message)
+        self.assertEqual(lookup()["size"], len(data))
+        self.page.evaluate("publishedImage.path='/other/file.webp'")
+        self.assertIsNone(lookup())
 
     def extract(self, media):
         trace, identify, data = self.mounted(media)
@@ -218,7 +250,7 @@ class ViewerTests(unittest.TestCase):
         checks = iter([True, True, False])
         with self.assertRaisesRegex(ComposerStopped, "original_access_changed"):
             read(lambda: next(checks))
-        self.page.evaluate("document.querySelector('img').dataset.job = 'other'")
+        self.page.evaluate("document.querySelector('img').__reactFiberTest.memoizedProps.item.publication.publicationId='other'")
         with self.assertRaisesRegex(ComposerStopped, "original_receipt_mismatch"):
             read()
         self.page.evaluate("document.body.append(document.querySelector('div').cloneNode(true))")

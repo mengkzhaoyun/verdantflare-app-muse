@@ -118,6 +118,7 @@ def read_viewer(page, media, trace, *, current, identify, expected_digest=None):
         handle = element.evaluate_handle(_OPEN, [tag, mime, 268435456])
         width, height, size, digest = handle.evaluate("h => h?.meta")
         if (not all(type(n) is int and n > 0 for n in (width, height, size))
+                or size != getattr(identify, "original_size", size)
                 or size > 268435456 or not re.fullmatch("[a-f0-9]{64}", digest)
                 or (expected_digest is not None and digest != expected_digest)):
             raise ComposerStopped("original_mismatch")
@@ -228,4 +229,41 @@ def video_identifier(page, trace, text, *, current):
         if matched is True and current(trace.thread) is True and page.url == url:
             return trace
         return None
+    return identify
+
+
+def image_identifier(page, trace, text, *, current, video=None):
+    """Pin a published original before opening its viewer."""
+    from muse_response import image_publication
+    record = image_publication(page, trace, text, current=current, video=video)
+    if not record:
+        raise ComposerStopped("original_receipt_mismatch")
+    url = page.url
+
+    def identify(element):
+        if page.url != url or current(trace.thread) is not True:
+            return None
+        matched = element.evaluate(r"""(el, record) => {
+          if (!el.isConnected || el.tagName!=='IMG' || !el.closest('[role=dialog]') ||
+              location.origin!=='https://muse.ai' || !el.currentSrc.startsWith('blob:https://muse.ai/') ||
+              el.naturalWidth!==record.width || el.naturalHeight!==record.height) return false;
+          const keys = Object.keys(el).filter(k=>k.startsWith('__reactFiber'));
+          if (keys.length!==1) return false;
+          const chain = [];
+          for (let n=el[keys[0]],i=0;n&&i<64;n=n.return,i++)
+            if (n.memoizedProps) chain.push(n.memoizedProps);
+          const files = chain.filter(p=>p.item?.kind==='image');
+          if (files.length!==1) return false;
+          const item = files[0].item, file = item.publication;
+          return item.filename===record.path.split('/').pop() &&
+            file?.mimeType==='image/webp' && file.publicationId===record.publication &&
+            file.sizeBytes===record.size && typeof file.path==='string' &&
+            file.path.endsWith('/'+record.path.slice('workspace/'.length)) &&
+            chain.some(p=>p.src===el.currentSrc && Object.hasOwn(p,'imageRef')) &&
+            chain.some(p=>p.path===record.path && p.pathBacked===true);
+        }""", record)
+        if matched is True and current(trace.thread) is True and page.url == url:
+            return trace
+        return None
+    identify.original_size = record["size"]
     return identify

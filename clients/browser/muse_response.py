@@ -323,3 +323,97 @@ def video_detail(page, trace, text, *, current):
         return found
     except Exception:
         return None
+
+
+_IMAGE_PUBLICATION = r"""pin => {
+  if (location.origin!=='https://muse.ai') return null;
+  const mounted = new Map();
+  const elements = document.querySelectorAll('[data-message-id]');
+  for (const row of elements) {
+    const id = row.dataset.messageId;
+    if (!id || mounted.has(id)) return null;
+    let value;
+    for (const el of row.querySelectorAll('*')) {
+      const keys = Object.keys(el).filter(k=>k.startsWith('__reactFiber'));
+      if (keys.length!==1) continue;
+      for (let n=el[keys[0]],i=0;n && n.stateNode!==row && i<48;n=n.return,i++) {
+        const msg = n.memoizedProps?.msg;
+        if (!msg) continue;
+        if (msg.id!==id || msg.messageId!==id) return null;
+        if (value && value!==msg && JSON.stringify(msg)!==JSON.stringify(value)) return null;
+        value=msg;
+      }
+    }
+    if (!value) return null;
+    mounted.set(id,value);
+  }
+  const messages = [...mounted.values()];
+  const outputs = messages.filter(m=>m.role==='assistant' &&
+    m.rootMessageExecutionId===pin.execution && m.images?.length);
+  if (outputs.length!==1 || outputs[0].images.length!==1) return null;
+  const image = outputs[0].images[0], path = image.path;
+  if (image.mimeType!=='image/webp' || typeof path!=='string' ||
+      !/^workspace\/imagine_media\/[A-Za-z0-9_-]+\.webp$/.test(path) ||
+      image.filename!==path.split('/').pop()) return null;
+  if (messages.some(m=>m!==outputs[0] && m.role==='assistant' &&
+      m.images?.some(i=>i.path===path))) return null;
+  const matches = [];
+  for (const m of messages) for (const p of m.presentations ?? []) {
+    for (const file of p.data?.images ?? []) {
+      if (typeof file.path!=='string' || !file.path.endsWith('/'+path.slice('workspace/'.length))) continue;
+      if (m.role!=='assistant' || m.presentations.length!==1 || p.kind!=='image' ||
+          p.data.images.length!==1 || p.presentationMessageId!==m.id || p.hostMessageId!==m.id ||
+          m.files?.length || m.images?.length || file.missing!==false || file.mime!=='image/webp' ||
+          ![file.width,file.height,file.byteLen].every(n=>Number.isSafeInteger(n)&&n>0) ||
+          ![p.presentationId,file.publicationId].every(s=>typeof s==='string' && s.trim())) return null;
+      matches.push({message:m.id,presentation:p.presentationId,publication:file.publicationId,
+                    path,width:file.width,height:file.height,size:file.byteLen});
+    }
+  }
+  if (matches.length!==1) return null;
+  const result = matches[0];
+  if (pin.video) {
+    const m = mounted.get(pin.video.message), target = m?.replyToTarget;
+    if (m?.role!=='user' || m.rootMessageExecutionId!==pin.video.execution ||
+        m.replyToMessageId!=null || m.images?.length || m.files?.length ||
+        target?.type!=='presentation' || target.presentationEventId!==result.message ||
+        target.path!=null) return null;
+  }
+  return result;
+}"""
+
+
+def image_publication(page, trace, text, *, current, video=None):
+    """Cross-check an accepted single image and optional existing presentation reply.
+
+    video is an independently pinned (trace, rendered message) pair.
+    This is not an acceptance or a fallback for uploaded video attachments.
+    """
+    try:
+        url = page.url
+        def links():
+            image = mounted_activity(page, "image", trace, text, current=current)
+            if not image or image["status"] != "success":
+                return None
+            if video is None:
+                return image
+            other, prompt = video
+            if other.thread != trace.thread or other.execution == trace.execution:
+                return None
+            reply = mounted_activity(page, "video", other, prompt, current=current)
+            return (image, reply) if reply else None
+
+        before = links()
+        if not before or page.url != url:
+            return None
+        pin = {"execution": trace.execution}
+        if video is not None:
+            pin["video"] = dict(message=video[0].message, execution=video[0].execution)
+        result = page.evaluate(_IMAGE_PUBLICATION, pin)
+        if (not result or links() != before or page.url != url
+                or page.evaluate(_IMAGE_PUBLICATION, pin) != result
+                or current(trace.thread) is not True or page.url != url):
+            return None
+        return result
+    except Exception:
+        return None
