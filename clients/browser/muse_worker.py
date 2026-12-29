@@ -31,12 +31,8 @@ def idle_profile(owner, scope):
 
 
 @contextmanager
-def managed_session(owner, scope, *, media, check_account, claim, observe, pin):
-    """Keep Inspect and the one Submit on the same private browser lease.
-
-    check_account validates the proof against the queued or claimed call.
-    The caller must exit the context even when the ledger refuses its claim.
-    """
+def _owner_page(owner, scope, check_account):
+    """Use only the already bound, idle private profile for either operation."""
     with idle_profile(owner, scope) as (folder, cancel):
         if not owner.probe() or cancel.is_set():
             raise ComposerStopped("proxy_or_session_unavailable")
@@ -58,14 +54,6 @@ def managed_session(owner, scope, *, media, check_account, claim, observe, pin):
                     center.close()
             if viewer.browser.pages != [page]:
                 raise ComposerStopped("unexpected_tab")
-            # Only navigate the worker's own page, never a user's active tab.
-            # Install listeners before loading the composer so an already-open
-            # WebSocket can be observed at click time.
-            subscribe = observe(page)
-            response = page.goto(HOME, wait_until="domcontentloaded", timeout=10000)
-            if response is None or not response.ok or page.url != HOME:
-                raise ComposerStopped("composer_unavailable")
-            page.locator("textarea:visible").first.wait_for(timeout=7000)
 
             def current():
                 return (not cancel.is_set() and viewer.browser.pages == [page]
@@ -74,9 +62,155 @@ def managed_session(owner, scope, *, media, check_account, claim, observe, pin):
                         and owner.probe() and check_account(proof) is True
                         and not cancel.is_set())
 
-            sender = Composer(page, media=media, check=current, claim=claim,
-                              observe=subscribe, pin=pin)
-            sender.inspect()
-            yield sender
+            yield page, proof, current
         finally:
             viewer.stop()
+
+
+@contextmanager
+def managed_session(owner, scope, *, media, check_account, claim, observe, pin):
+    """Keep Inspect and the one Submit on the same private browser lease.
+
+    check_account validates the proof against the queued or claimed call.
+    The caller must exit the context even when the ledger refuses its claim.
+    """
+    with _owner_page(owner, scope, check_account) as (page, _, current):
+        # Only navigate the worker's own page, never a user's active tab.
+        # Install listeners before loading the composer so an already-open
+        # WebSocket can be observed at click time.
+        subscribe = observe(page)
+        response = page.goto(HOME, wait_until="domcontentloaded", timeout=10000)
+        if response is None or not response.ok or page.url != HOME:
+            raise ComposerStopped("composer_unavailable")
+        page.locator("textarea:visible").first.wait_for(timeout=7000)
+
+        sender = Composer(page, media=media, check=current, claim=claim,
+                          observe=subscribe, pin=pin)
+        sender.inspect()
+        yield sender
+
+
+# Only in the dedicated background page. Click in the same DOM turn as
+# identity verification, never a generic button or a control inside a form.
+_OPEN_ORIGINAL = r"""([kind,record])=>{
+  if (location.origin!=='https://muse.ai') return false;
+  const dialogs = document.querySelectorAll('[role=dialog],dialog[open],[role=alertdialog]');
+  if (dialogs.length!==(kind==='video'?1:0)) return false;
+  const root = dialogs[0] || document;
+  const matches = [...root.querySelectorAll('button[type=button]')].filter(el=>{
+    if (!el.offsetWidth || !el.offsetHeight || el.disabled || el.closest('form') ||
+        el.getAttribute('aria-disabled')==='true') return false;
+    const keys=Object.keys(el).filter(k=>k.startsWith('__reactFiber'));
+    if (keys.length!==1) return false;
+    const chain=[];
+    for(let n=el[keys[0]],i=0;n&&i<64;n=n.return,i++)
+      if(n.memoizedProps) chain.push(n.memoizedProps);
+    if (kind==='detail') return chain.some(({action:a})=>a?.type==='goal' &&
+      a.status==='success' && a.message_id===record.goal && a.details?.goal?.id===record.goal &&
+      a.details?.goal_actions?.[0]?.subject_id===record.delegate);
+    const label=el.getAttribute('aria-label')||'';
+    if (kind==='image') return /^(打开生成的图片|Open generated image)/i.test(label) &&
+      el.closest('[data-hatch-thread-media]') && chain.some(p=>{
+        const f=p.mediaItem?.publication;
+        return f?.publicationId===record.publication && f.sizeBytes===record.size &&
+          f.mimeType==='image/webp' && f.path?.endsWith('/'+record.path.slice('workspace/'.length));
+      });
+    return kind==='video' && /^(播放|Play\b)/i.test(label) &&
+      label.endsWith(record.path.split('/').pop()) &&
+      chain.some(p=>typeof p.src==='string' && p.src.endsWith('/'+record.path));
+  });
+  if (matches.length!==1) return false;
+  if (kind==='video') root.addEventListener('play',e=>{
+    if (e.target.tagName==='VIDEO') { e.target.muted=true; e.target.pause(); }
+  },true);
+  matches[0].click();
+  return true;
+}"""
+
+
+def collect_original(owner, scope, *, media, trace, text, check_account, in_thread,
+                     source, sink, expected_digest=None):
+    """Read one previously accepted output. The private host checks the pinned
+    trace and account against the ledger, never a URL or job supplied by Studio.
+    """
+    try:
+        _collect_original(owner, scope, media, trace, text, check_account, in_thread,
+                          source, sink, expected_digest)
+    except ComposerStopped:
+        raise
+    except Exception:
+        # Browser and transport exceptions may contain private navigation data.
+        raise ComposerStopped("original_unavailable") from None
+
+
+def _collect_original(owner, scope, media, trace, text, check_account, in_thread,
+                      source, sink, expected_digest):
+    from time import monotonic
+    from muse_composer import Trace
+    from muse_original import image_identifier, video_identifier, read_viewer, transfer_original
+    from muse_response import mounted_activity
+
+    if (not isinstance(trace, Trace) or not trace.matches(media) or not callable(in_thread)
+            or not callable(check_account) or not isinstance(text, str) or not text.strip()):
+        raise ComposerStopped("invalid_original")
+    with _owner_page(owner, scope, check_account) as (page, proof, active):
+        stopped = False
+
+        def current(thread):
+            nonlocal stopped
+            if stopped:
+                return False
+            stopped = True
+            if (thread == trace.thread and active() and not page.is_closed()
+                    and page.url == HOME and in_thread(page, thread) is True
+                    and page.url == HOME and active()):
+                stopped = False
+            return not stopped
+
+        def guard():
+            return current(trace.thread)
+
+        def wait_for(read):
+            deadline = monotonic()+10
+            while guard() and monotonic()<deadline:
+                value = read()
+                if value:
+                    return value
+                page.wait_for_timeout(200)
+            raise ComposerStopped("original_unavailable")
+
+        def open_one(kind, record):
+            if not guard() or page.evaluate(_OPEN_ORIGINAL, [kind, record]) is not True:
+                raise ComposerStopped("original_unavailable")
+
+        if not active():
+            raise ComposerStopped("original_access_changed")
+        response = page.goto(HOME, wait_until="domcontentloaded", timeout=10000)
+        if response is None or not response.ok or page.url != HOME:
+            raise ComposerStopped("original_unavailable")
+        page.locator("[data-message-id]").first.wait_for(state="attached", timeout=7000)
+        link = wait_for(lambda: mounted_activity(page, media, trace, text, current=current))
+        if link["status"] != "success":
+            raise ComposerStopped("original_pending")
+        if media == "video":
+            open_one("detail", link)
+            page.locator('[role=dialog] button').first.wait_for(timeout=7000)
+
+            def locate_video():
+                try:
+                    return video_identifier(page, trace, text, current=current)
+                except ComposerStopped:
+                    return None
+
+            identify = wait_for(locate_video)
+        else:
+            identify = image_identifier(page, trace, text, current=current)
+        open_one(media, identify.detail)
+        selector = '[role=dialog] ' + ('img' if media == "image" else 'video')
+        target = page.locator(selector + ':visible')
+        wait_for(lambda: target.count() == 1 and target.evaluate(
+            "n=>n.tagName==='IMG'?n.complete && n.naturalWidth>0:n.readyState>=2", timeout=1500))
+        element = target.element_handle(timeout=1500)
+        result = read_viewer(page, media, trace, current=guard, identify=identify,
+                             expected_digest=expected_digest)
+        transfer_original(result, observe=lambda: (proof, identify(element)), source=source, sink=sink)

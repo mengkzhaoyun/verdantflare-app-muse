@@ -196,6 +196,90 @@ class ViewerTests(unittest.TestCase):
         self.page.evaluate("publishedImage.path='/other/file.webp'")
         self.assertIsNone(lookup())
 
+    def queued_viewer(self, media):
+        self.page.evaluate("""media => {
+          const dialog = document.querySelector('div');
+          const el = dialog.querySelector('img,video');
+          dialog.removeAttribute('role');
+          dialog.hidden = true;
+          el.hidden = true;
+          window.opens = [];
+          const show = () => { dialog.hidden=false; dialog.setAttribute('role','dialog'); };
+          const display = () => { window.opens.push(media); show(); el.hidden=false; };
+          if (media==='image') {
+            const b = document.body.appendChild(document.createElement('button'));
+            b.type='button';
+            b.setAttribute('aria-label','Open generated image');
+            b.setAttribute('data-hatch-thread-media','');
+            const mediaItem=el.__reactFiberTest.memoizedProps.item;
+            b.__reactFiberTest={memoizedProps:{mediaItem}};
+            b.onclick=display;
+          } else {
+            const b=document.querySelector('body > button');
+            b.type='button'; b.innerText='Activity';
+            b.onclick=()=>{window.opens.push('detail'); show();};
+            const play=dialog.appendChild(document.createElement('button'));
+            play.type='button'; play.innerText='Play';
+            play.setAttribute('aria-label','Play original.mp4');
+            play.__reactFiberTest={memoizedProps:{src:el.__reactFiberTest.memoizedProps.mediaItem.path}};
+            play.onclick=display;
+          }
+        }""", media)
+
+    @unittest.skipUnless(os.environ.get("MUSE_LOCAL_FIXTURES"), "private archives")
+    def test_managed_collection(self):
+        from io import BytesIO
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock, patch
+        from muse_desktop import Controller
+        from muse_worker import collect_original
+        for media in ("image", "video"):
+            with self.subTest(media=media), TemporaryDirectory() as directory:
+                self.page.goto("https://muse.ai/")
+                trace, _, data = self.mounted(media)
+                self.queued_viewer(media)
+                scope = "1"*64
+                folder = Path(directory)/scope
+                (folder/"profile").mkdir(parents=True)
+                owner = Controller(Path(directory), Mock(), lambda: True)
+                owner.handle("status", dict(scope=scope))
+                owner.viewer.address.return_value = "sample@example.invalid"
+                owner.observe("check", folder)
+                proof = owner.observe("confirm", folder)
+                saved = (folder/"binding.json").read_bytes()
+                def collect(sink, check):
+                    with patch("muse_worker.Viewer") as factory, patch.object(self.page, "goto") as goto:
+                        goto.return_value.ok = True
+                        viewer = factory.return_value
+                        viewer.linked = None
+                        viewer.home = self.page
+                        viewer.browser.pages = [self.page]
+                        viewer.address.return_value = owner.viewer.address.return_value
+                        try:
+                            collect_original(owner, scope, media=media, trace=trace, text="fixture prompt",
+                                             check_account=check, in_thread=lambda page,t: t=="thread",
+                                             source=BytesIO(bytes([1])*100), sink=sink)
+                        finally:
+                            viewer.stop.assert_called_once()
+                            self.assertIsNone(owner.worker_cancel)
+                            self.assertEqual((folder/"binding.json").read_bytes(), saved)
+                sink = BytesIO()
+                def takeover(value):
+                    if self.page.evaluate("opens.length"):
+                        owner.worker_cancel.set()
+                    return value == proof
+                with self.assertRaises(ComposerStopped):
+                    collect(sink, takeover)
+                self.assertEqual(sink.getvalue(), b"")
+                self.page.goto("https://muse.ai/")
+                self.mounted(media)
+                self.queued_viewer(media)
+                collect(sink, lambda value: value == proof)
+                self.assertEqual(self.page.evaluate("opens"), ["image"] if media=="image" else ["detail","video"])
+                _, payload = sink.getvalue().split(b"\n", 1)
+                self.assertTrue(payload[:len(data)] == data)
+                self.assertTrue(payload[len(data):].startswith(b'["complete-v1"'))
+
     def extract(self, media):
         trace, identify, data = self.mounted(media)
         result = read_viewer(self.page, media, trace, current=lambda: True, identify=identify,

@@ -229,6 +229,7 @@ def video_identifier(page, trace, text, *, current):
         if matched is True and current(trace.thread) is True and page.url == url:
             return trace
         return None
+    identify.detail = detail
     return identify
 
 
@@ -265,5 +266,6 @@ def image_identifier(page, trace, text, *, current, video=None):
         if matched is True and current(trace.thread) is True and page.url == url:
             return trace
         return None
+    identify.detail = record
     identify.original_size = record["size"]
     return identify
