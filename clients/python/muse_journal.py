@@ -346,14 +346,38 @@ class ProjectJournal:
     def image_info(self, store, *, scope, account, task, slot=0):
         return self._info(store, "image", scope, account, task, slot)
 
-    def _info(self, store, media, scope, account, task, slot):
+    def compare_first_frame(self, store, *, scope, account, task, source, video, authorize, slot=0):
+        """Review already collected bytes against the immutable input and result for this order."""
+        from muse_video import first_frame_similarity
+
+        if type(source) is not bytes or type(video) is not bytes:
+            raise ProjectMismatch("invalid_review_bytes")
+        frame_digest, video_digest = sha256(source).hexdigest(), sha256(video).hexdigest()
+
+        def verify():
+            if authorize(scope, "video", task) is not True:
+                raise ProjectMismatch("review_authorization_required")
+            loaded = self.load(store, media="video", scope=scope, account=account, task=task)
+            frame = loaded.frame or loaded.pin
+            if loaded.purpose != "first_frame" or not frame or frame.sha256 != frame_digest:
+                raise ProjectMismatch("wrong_first_frame")
+            self._info(store, "video", scope, account, task, slot, expected_digest=video_digest)
+            return loaded.binding()
+
+        binding = verify()
+        result = first_frame_similarity(source, video)
+        if verify() != binding:
+            raise ProjectMismatch("wrong_task_intent")
+        return dict(result, source_sha256=frame_digest, video_sha256=video_digest, slot=slot)
+
+    def _info(self, store, media, scope, account, task, slot, *, expected_digest=None):
         """Read already verified output details after the host authorizes this task."""
         if type(slot) is not int or not 0 <= slot < 2**63:
             raise ProjectMismatch("invalid_output_index")
         loaded = self.load(store, media=media, scope=scope, account=account, task=task)
         table = "muse_image_info" if media == "image" else "muse_video_info"
         with closing(sqlite3.connect(self.path)) as db:
-            row = db.execute(f"""SELECT v.info FROM muse_project_intents i
+            row = db.execute(f"""SELECT v.info,o.digest FROM muse_project_intents i
                 JOIN muse_project_receipts r USING(org,media,task)
                 JOIN muse_project_results o ON o.call_id=r.call_id
                 JOIN {table} v ON v.call_id=o.call_id AND v.slot=o.slot AND v.digest=o.digest
@@ -361,6 +385,8 @@ class ProjectJournal:
                              (scope.organization_id, media, task, self._encode(loaded), slot)).fetchone()
         if not row:
             raise ProjectMismatch("original_unavailable")
+        if expected_digest is not None and row[1] != expected_digest:
+            raise ProjectMismatch("wrong_video_original")
         return json.loads(row[0])
 
     def recover(self, store, orders, *, scope, account, task):

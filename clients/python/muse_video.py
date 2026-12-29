@@ -82,3 +82,44 @@ def inspect_video(data):
         return _measure(report)
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
         raise ValueError("invalid_video") from None
+
+
+def first_frame_similarity(source, video):
+    """Measure one WebP/MP4 pair without altering either original or assigning a pass grade."""
+    import re
+    from muse_image import inspect_image
+
+    image = inspect_image(source, "image/webp")
+    film = inspect_video(video)
+    width, height = film["width"], film["height"]
+    if (image["orientation"] != 1 or film["rotation"] != 0 or
+            image["aspect_ratio"] != film["aspect_ratio"] or
+            Fraction(width, height) != Fraction(image["width"], image["height"])):
+        raise ValueError("incompatible_frame_geometry")
+    executable = shutil.which("ffmpeg")
+    if not executable:
+        raise ValueError("frame_comparison_unavailable")
+    filters = (f"[0:v]scale={width}:{height}:flags=lanczos,format=yuv420p[ref];"
+               "[1:V:0]trim=end_frame=1,setpts=PTS-STARTPTS,format=yuv420p[v];"
+               "[v][ref]ssim=stats_file=-:shortest=1[out]")
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            still, movie = Path(folder) / "frame.webp", Path(folder) / "original.mp4"
+            still.write_bytes(source)
+            movie.write_bytes(video)
+            process = subprocess.run(
+                [executable, "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file",
+                 "-f", "webp_pipe", "-i", str(still), "-protocol_whitelist", "file", "-enable_drefs", "0",
+                 "-f", "mov", "-i", str(movie), "-filter_complex", filters, "-map", "[out]",
+                 "-frames:v", "1", "-f", "null", "-"],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=90,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                env={k: os.environ[k] for k in ("SystemRoot", "PATH", "TEMP", "TMP") if k in os.environ})
+    except (OSError, subprocess.TimeoutExpired):
+        raise ValueError("frame_comparison_unavailable") from None
+    match = re.fullmatch(rb"n:1 [^\r\n]* All:(-?\d+\.\d+) \([^\r\n]*\)", process.stdout.strip())
+    if process.returncode or process.stderr.strip() or not match or not -1 <= float(match[1]) <= 1:
+        raise ValueError("frame_comparison_failed")
+    return dict(ssim=float(match[1]), frame_index=0, width=width, height=height,
+                aspect_ratio=film["aspect_ratio"], duration_ms=film["duration_ms"],
+                frames=film["frames"], audio_tracks=film["audio_tracks"])

@@ -1,5 +1,6 @@
 import json
 import multiprocessing
+import os
 import sqlite3
 import tempfile
 import threading
@@ -527,11 +528,13 @@ class ProjectJournalTest(unittest.TestCase):
         ProjectJournal(self.path).result(self.store, orders, **args)
         self.assertEqual(self.host.image_info(self.store, **args)["output_count"], 2)
 
-    def prepare_video(self):
+    def prepare_video(self, frame=None):
         scope = TextScope(self.scope.organization_id, self.scope.user_id, self.scope.project_id)
         task = "video-race"
         params = dict(route="muse", model="muse-video-2", project_id=scope.project_id,
                       prompt="lake", duration_seconds=5, aspect_ratio="16:9")
+        if frame:
+            params.update(image_output=asdict(frame), artifact_id=frame.artifact_id)
         intent = Orders._intent(task=task, model=params["model"], account="account", key=task,
                                 operation="generate", parameters=params)
         self.store.get.return_value = SimpleNamespace(
@@ -539,6 +542,40 @@ class ProjectJournalTest(unittest.TestCase):
             request=params, authority=self.owner, input_digest=intent["input_sha256"], idempotency_key=task)
         self.host.prepare(self.store, media="video", scope=scope, account="account", expected=intent)
         return dict(task=task, scope=scope, account="account")
+
+    @unittest.skipUnless(os.getenv("MUSE_LOCAL_FIXTURES"), "requires I5 and V4 archives")
+    def test_registered_frame_comparison(self):
+        from muse_video import inspect_video
+        root = Path(os.environ["MUSE_LOCAL_FIXTURES"])
+        source = (root / "I5-iceland.webp").read_bytes()
+        video = (root / "V4-iceland-original.mp4").read_bytes()
+        silent = (root / "V4-iceland.mp4").read_bytes()
+        frame = RegisteredFrame("imgtask-0123456789abcdef", 0, self.pin.artifact_id, sha256(source).hexdigest())
+        args = self.prepare_video(frame)
+        orders = Mock(media="video")
+        orders.recover.return_value = dict(schema_version=1, media="video", call_id="video-call",
+                                           state="succeeded", accepted=True, provider_job_id="video-job",
+                                           reason_code="")
+        orders.result_with_info.return_value = video, dict(inspect_video(video), output_count=1)
+        self.host.result(self.store, orders, **args)
+        def review(image=source, movie=video, allow=lambda *_: True, slot=0):
+            return ProjectJournal(self.path).compare_first_frame(
+                self.store, **args, source=image, video=movie, authorize=allow, slot=slot)
+        info = review()
+        self.assertAlmostEqual(info["ssim"], 0.926935, delta=0.002)
+        self.assertEqual((info["frame_index"], info["duration_ms"], info["frames"]), (0, 5000, 120))
+        self.assertEqual(info["source_sha256"], frame.sha256)
+        self.assertEqual(info["video_sha256"], sha256(video).hexdigest())
+        self.assertEqual(len(info["audio_tracks"]), 1)
+        with self.assertRaisesRegex(ProjectMismatch, "wrong_first_frame"):
+            review(image=source[:-1])
+        with self.assertRaisesRegex(ProjectMismatch, "wrong_video_original"):
+            review(movie=silent)
+        with self.assertRaisesRegex(ProjectMismatch, "original_unavailable"):
+            review(slot=1)
+        with self.assertRaisesRegex(ProjectMismatch, "review_authorization_required"):
+            review(allow=Mock(side_effect=[True, False]))
+        orders.result_with_info.assert_called_once()
 
     def test_concurrent_video_manifest_and_legacy_slot(self):
         args = self.prepare_video()

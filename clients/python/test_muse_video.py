@@ -9,7 +9,7 @@ from unittest.mock import patch
 import httpx
 
 from muse_orders import Orders
-from muse_video import inspect_video
+from muse_video import first_frame_similarity, inspect_video
 
 
 class VideoTest(unittest.TestCase):
@@ -58,6 +58,24 @@ class VideoTest(unittest.TestCase):
                 "muse_video.subprocess.run", side_effect=subprocess.TimeoutExpired("probe", 90)):
             with self.assertRaisesRegex(ValueError, "video_probe_unavailable"):
                 inspect_video(self.data)
+
+    def test_first_frame_incompatible_or_ambiguous(self):
+        image = dict(width=2048, height=1152, aspect_ratio="16:9", orientation=1)
+        film = dict(width=1280, height=720, rotation=90, aspect_ratio="16:9")
+        with patch("muse_image.inspect_image", return_value=image), patch(
+                "muse_video.inspect_video", return_value=film), patch(
+                "muse_video.shutil.which", return_value="ffmpeg"), patch("muse_video.subprocess.run") as run:
+            with self.assertRaisesRegex(ValueError, "incompatible_frame_geometry"):
+                first_frame_similarity(b"image", b"film")
+            run.assert_not_called()
+            film["rotation"] = 0
+            for line in (b"", b"n:1 Y:1 All:1.2 (inf)", b"n:1 Y:0 All:0.3 (1)\nn:2 Y:0 All:0.1 (1)"):
+                run.return_value = subprocess.CompletedProcess([], 0, line, b"")
+                with self.assertRaisesRegex(ValueError, "frame_comparison_failed"):
+                    first_frame_similarity(b"image", b"film")
+            run.side_effect = subprocess.TimeoutExpired("ffmpeg", 90)
+            with self.assertRaisesRegex(ValueError, "frame_comparison_unavailable"):
+                first_frame_similarity(b"image", b"film")
 
     def test_matching_headers_are_insufficient(self):
         data = b"not video"
