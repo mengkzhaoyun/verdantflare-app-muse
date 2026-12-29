@@ -392,6 +392,10 @@ class Controller:
                     self.close("offline")
                 else:
                     self.proof = self.observe(action, folder)
+                    # Checking the account may take the remaining idle window.
+                    # Count the completed user action, never a status poll, so
+                    # the next expire() cannot discard a freshly shown candidate.
+                    self.last = time.monotonic()
                     self.revision = str(uuid4())
             else:
                 return 400, {}

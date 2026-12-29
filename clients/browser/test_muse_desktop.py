@@ -159,6 +159,41 @@ class DesktopTests(unittest.TestCase):
         self.viewer.address.return_value = None
         self.assertEqual(self.call("check")["state"], "verify")
 
+    def test_interactive_check_gets_time_to_confirm_but_poll_does_not_extend(self):
+        with patch("muse_desktop.time.monotonic") as clock:
+            clock.return_value = 100
+            self.call("open")
+            clock.return_value = 999
+
+            def slow_address(**_):
+                clock.return_value = 1005
+                return "sample@example.invalid"
+
+            self.viewer.address.side_effect = slow_address
+            self.assertEqual(self.call("check")["state"], "confirm")
+            self.ctrl.expire()  # The server runs expire immediately after the reply.
+            self.assertTrue(self.call("status")["open"])
+            self.assertFalse(list(self.root.rglob("binding.json")))
+            self.viewer.address.side_effect = None
+            clock.return_value = 1904
+            self.assertEqual(self.call("confirm")["state"], "verified")
+            clock.return_value = 1906
+            self.assertTrue(self.call("status")["open"])
+            clock.return_value = 2805
+            self.assertFalse(self.call("status")["open"])
+            self.assertTrue(self.call("status")["checked_at"])
+
+    def test_stale_session_cannot_extend_takeover(self):
+        with patch("muse_desktop.time.monotonic") as clock:
+            clock.return_value = 100
+            self.call("open")
+            clock.return_value = 999
+            self.call("check", status=409, revision="stale")
+            clock.return_value = 1001
+            self.call("check", status=409)
+            self.assertFalse(self.call("status")["open"])
+            self.viewer.address.assert_not_called()
+
     def test_outage_and_expiry(self):
         self.probe.return_value = False
         self.assertEqual(self.call("open")["state"], "offline")
