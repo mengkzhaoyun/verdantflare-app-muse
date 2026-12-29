@@ -175,3 +175,40 @@ def frame_selector(origin, token):
         return RegisteredFrame(values[0], int(values[1]), values[2], values[3])
 
     return select
+
+
+def private_server(media, role, port):
+    """One private reader per process, reached through the local internal proxy."""
+    routes = {
+        ("image", "lookup"): image_reader, ("video", "lookup"): video_reader,
+        ("image", "input"): image_input_reader, ("video", "input"): video_input_reader,
+        ("image", "frame"): image_frame_reader,
+    }
+    factory = routes.get((media, role))
+    if factory is None or type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("invalid_private_reader")
+    own = f"MUSE_{media.upper()}_{role.upper()}_TOKEN"
+    for name, value in os.environ.items():
+        if not value or name == own:
+            continue
+        if ((name.startswith("MUSE_") and name.endswith("_TOKEN"))
+                or name == ("VIDEO" if media == "image" else "IMAGE") + "_PROJECT_SERVICE_TOKEN"):
+            raise ValueError("unexpected_private_credential")
+    import uvicorn
+    config = uvicorn.Config(factory(), host="127.0.0.1", port=port, workers=1,
+                            proxy_headers=False, access_log=False, log_level="error",
+                            server_header=False, ws="none", lifespan="off", interface="asgi3")
+    return uvicorn.Server(config)
+
+
+if __name__ == "__main__":
+    import sys
+    if len(sys.argv) != 4 or not sys.argv[3].isascii() or not sys.argv[3].isdigit():
+        raise SystemExit("usage: python -m muse_installation image|video lookup|input|frame PORT")
+    try:
+        server = private_server(sys.argv[1], sys.argv[2], int(sys.argv[3]))
+    except Exception:
+        raise SystemExit("private reader configuration rejected") from None
+    server.run()
+    if not server.started:
+        raise SystemExit("private reader unavailable")

@@ -30,7 +30,7 @@ jobs:
           version=$(cat VERSION)
           [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           echo "name=muse-channel-$version" >> "$GITHUB_OUTPUT"
-          python -m pip install httpx==0.28.1 Pillow==12.3.0 -r clients/browser/requirements.txt
+          python -m pip install httpx==0.28.1 uvicorn==0.40.0 Pillow==12.3.0 -r clients/browser/requirements.txt
           go mod download
           go mod verify
       - name: Build and test order core and channel

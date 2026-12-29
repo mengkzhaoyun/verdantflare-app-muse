@@ -18,7 +18,7 @@ if os.getenv("MUSE_TEST_CLIENT_ROOT"):
     client = Path(os.environ["MUSE_TEST_CLIENT_ROOT"]) / media
 sys.path[:0] = [str(service), str(client)]
 import muse_installation
-from muse_installation import image_reader, video_reader, text_host
+from muse_installation import text_host
 
 assert Path(muse_installation.__file__).resolve().parent == client.resolve()
 
@@ -31,7 +31,6 @@ os.environ[domain + "_PROJECT_SERVICE_TOKEN"] = cfg["project_token"]
 os.environ[prefix + "JOURNAL"] = str(Path(work) / "journal.db")
 if mode in ("lookup", "input", "frame"):
     import socket
-    import uvicorn
 
     if mode == "frame":
         import sqlite3
@@ -86,16 +85,13 @@ if mode in ("lookup", "input", "frame"):
         reader.read_result(task, 0)
     elif mode == "input":
         os.environ[prefix + "INPUT_TOKEN"] = cfg["token"]
-        reader = muse_installation.image_input_reader() if media == "image" else muse_installation.video_input_reader()
     else:
         os.environ[prefix + "LOOKUP_TOKEN"] = cfg["token"]
-        reader = image_reader() if media == "image" else video_reader()
 
     async def listen():
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
-            server = uvicorn.Server(uvicorn.Config(reader, access_log=False, lifespan="off",
-                                                    log_level="error", proxy_headers=False))
+            server = muse_installation.private_server(media, mode, sock.getsockname()[1])
             running = asyncio.create_task(server.serve(sockets=[sock]))
             while not server.started:
                 if running.done():
