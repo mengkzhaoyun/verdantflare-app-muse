@@ -236,3 +236,90 @@ def mounted_activity(page, media, trace, text, *, current):
         return link
     except Exception:
         return None
+
+
+_VIDEO_DETAIL = r"""pin => {
+  if (location.origin!=='https://muse.ai' ||
+      !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(pin.job) ||
+      !/^call_[a-f0-9]{32}$/.test(pin.delegate)) return null;
+  const dialogs = document.querySelectorAll('[role=dialog]');
+  if (dialogs.length!==1) return null;
+  const rows = new Set(), groups = new Set();
+  for (const el of document.querySelectorAll('button,[role=button]')) {
+    const keys = Object.keys(el).filter(k=>k.startsWith('__reactFiber'));
+    if (keys.length!==1) continue;
+    for (let n=el[keys[0]],i=0;n&&i<48;n=n.return,i++) {
+      const props = n.memoizedProps;
+      if (props?.action?.message_id===pin.goal) rows.add(props.action);
+      if (dialogs[0].contains(el) && Array.isArray(props?.goalActions)) groups.add(props.goalActions);
+    }
+  }
+  if (rows.size!==1 || !groups.size) return null;
+  const row = [...rows][0], d = row.details, steps = d?.goal_actions;
+  if (row.type!=='goal' || row.status!=='success' || d?.goal?.id!==pin.goal ||
+      d.finish_status?.status!=='success' || d.goal_actions_has_more!==false ||
+      d.goal_actions_refresh_required || d.goal_actions_removed?.length ||
+      !Array.isArray(steps) || steps.length<4 || steps.length!==d.goal_action_count ||
+      new Set(steps.map(s=>s.id)).size!==steps.length ||
+      steps[0].id!=='ga-root-subagent-dispatch-'+pin.execution+'-'+pin.delegate ||
+      steps[0].agent_id!==d.activity_thread_agent_id) return null;
+  const one = list => list.length===1 ? list[0] : null;
+  let result = null;
+  for (const reports of groups) {
+    if (reports.length!==steps.length) return null;
+    for (const [i,s] of steps.entries()) {
+      const r = one(reports.filter(r=>r.id===s.id));
+      if (!r || !s.id || !s.subject_id || !s.agent_id || s.action_index!==i+1 ||
+          r.actionIndex!==s.action_index || r.agentId!==s.agent_id || r.kind!==s.kind ||
+          r.subjectId!==s.subject_id || r.status!==s.status) return null;
+    }
+    const root = one(reports.filter(r=>r.subjectId===pin.delegate));
+    if (!root || root.kind!=='tool_call' || root.actionIndex!==1 || root.status!=='SUCCESS' ||
+        typeof root.report!=='string' || (root.report.match(/\bvideo_id\b/g)||[]).length!==1 ||
+        root.report.match(/\bvideo_id\s+([a-f0-9-]+)\b/)?.[1]!==pin.job) return null;
+    const candidates = [];
+    for (const r of reports) {
+      if (r.kind!=='tool_call' || r.status!=='SUCCESS' || r.agentId===root.agentId ||
+          typeof r.report!=='string' || !/^call_[a-f0-9]{32}$/.test(r.subjectId)) continue;
+      const paths = r.report.match(/(?<![\w./-])workspace\/video-projects\/[0-9a-f-]+\/[A-Za-z0-9][A-Za-z0-9_-]{0,240}\.mp4(?![\w./?#%-])/g);
+      if (!paths) continue;
+      if (paths.length!==1 || (r.report.match(/\.mp4/gi)||[]).length!==1 ||
+          !paths[0].startsWith('workspace/video-projects/'+pin.job+'/') ||
+          reports.filter(a=>a.subjectId===r.subjectId).length!==1) return null;
+      const child = kind => one(reports.filter(a=>a.kind===kind && a.subjectId===r.agentId));
+      const start = child('subagent_started'), end = child('subagent_finished');
+      if (start?.status!=='SUCCESS' || end?.status!=='SUCCESS' ||
+          !(1<start.actionIndex && start.actionIndex<r.actionIndex && r.actionIndex<end.actionIndex))
+        return null;
+      candidates.push({call:r.subjectId,path:paths[0]});
+    }
+    const found = one(candidates);
+    if (!found || (result && (result.call!==found.call || result.path!==found.path))) return null;
+    result = found;
+  }
+  return result;
+}"""
+
+
+def video_detail(page, trace, text, *, current):
+    """Locate the accepted project's original in an already-open activity.
+
+    A candidate from chat text cannot replace the host's pinned project.
+    Revalidate the message after inspection in case the dialog changed.
+    """
+    try:
+        url = page.url
+        link = mounted_activity(page, "video", trace, text, current=current)
+        if not link or link["status"] != "success" or page.url != url:
+            return None
+        pin = dict(goal=link["goal"], delegate=link["delegate"],
+                   execution=trace.execution, job=trace.job)
+        found = page.evaluate(_VIDEO_DETAIL, pin)
+        if (not found or page.url != url
+                or mounted_activity(page, "video", trace, text, current=current) != link
+                or page.evaluate(_VIDEO_DETAIL, pin) != found
+                or current(trace.thread) is not True or page.url != url):
+            return None
+        return found
+    except Exception:
+        return None

@@ -186,3 +186,46 @@ def transfer_original(result, *, observe, source, sink):
     if verify() != proof:
         raise ComposerStopped("original_access_changed")
     header("complete-v1")
+
+
+def video_identifier(page, trace, text, *, current):
+    """Build read_viewer's identity callback from the verified tool output."""
+    from muse_response import video_detail
+    detail = video_detail(page, trace, text, current=current)
+    if not detail:
+        raise ComposerStopped("original_receipt_mismatch")
+    url = page.url
+
+    def identify(element):
+        if page.url != url or current(trace.thread) is not True:
+            return None
+        matched = element.evaluate(r"""(el, detail) => {
+          if (!el.isConnected || el.tagName!=='VIDEO' || !el.closest('[role=dialog]') ||
+              location.origin!=='https://muse.ai' || !el.currentSrc.startsWith('blob:https://muse.ai/'))
+            return false;
+          const keys = Object.keys(el).filter(k=>k.startsWith('__reactFiber'));
+          if (keys.length!==1) return false;
+          const chain = [];
+          for (let n=el[keys[0]],i=0;n&&i<64;n=n.return,i++)
+            if (n.memoizedProps) chain.push(n.memoizedProps);
+          const files = chain.filter(p=>p.mediaItem?.kind==='video');
+          const groups = chain.filter(p=>Array.isArray(p.goalActions));
+          if (files.length!==1 || files[0].src!==el.currentSrc || !groups.length) return false;
+          const item = files[0].mediaItem;
+          return item.filename===detail.path.split('/').pop() &&
+            [item.path,item.originalSource].every(p=>typeof p==='string' && p.endsWith('/'+detail.path)) &&
+            chain.some(p=>p.src===item.originalSource) &&
+            chain.some(p=>p.source?.url===el.currentSrc) &&
+            groups.every(({goalActions})=>{
+              const hits = goalActions.filter(s=>s.subjectId===detail.call);
+              if (hits.length!==1 || hits[0].kind!=='tool_call' || hits[0].status!=='SUCCESS' ||
+                  typeof hits[0].report!=='string') return false;
+              const paths = hits[0].report.match(/(?<![\w./-])workspace\/video-projects\/[0-9a-f-]+\/[A-Za-z0-9][A-Za-z0-9_-]{0,240}\.mp4(?![\w./?#%-])/g);
+              return paths?.length===1 && paths[0]===detail.path &&
+                hits[0].report.match(/\.mp4/gi)?.length===1;
+            });
+        }""", detail)
+        if matched is True and current(trace.thread) is True and page.url == url:
+            return trace
+        return None
+    return identify

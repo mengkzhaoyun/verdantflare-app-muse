@@ -7,9 +7,9 @@ import unittest
 
 from playwright.sync_api import sync_playwright
 from muse_composer import ComposerStopped, Trace
-from muse_response import mounted_activity
+from muse_response import mounted_activity, video_detail
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
-from muse_original import measure_original, read_viewer, transfer_original
+from muse_original import measure_original, read_viewer, transfer_original, video_identifier
 
 
 class ViewerTests(unittest.TestCase):
@@ -52,6 +52,47 @@ class ViewerTests(unittest.TestCase):
           button.__reactFiberTest = {stateNode:null,memoizedProps:{action:{
             type:'goal',message_id:id,status:'success',details}}};
         }""", [media, trace.message, trace.execution, trace.job])
+
+    def video_steps(self, trace):
+        self.page.evaluate("""job => {
+          const d = document.querySelector('button').__reactFiberTest.memoizedProps.action.details;
+          const steps = d.goal_actions;
+          for (const [kind,subject_id] of [['subagent_started','child'],['tool_call','call_'+'3'.repeat(32)],
+                                            ['subagent_finished','child']]) {
+            steps.push({kind,subject_id,agent_id:'child',id:'s'+steps.length,
+                        status:'SUCCESS',action_index:steps.length+1});
+          }
+          d.goal_action_count = steps.length;
+          const reports = steps.map(s=>({id:s.id,actionIndex:s.action_index,subjectId:s.subject_id,
+            agentId:s.agent_id,status:s.status,kind:s.kind}));
+          reports[0].report = 'video_id '+job;
+          reports[2].report = 'workspace/video-projects/'+job+'/original.mp4';
+          for (const list of [reports,structuredClone(reports)]) {
+            document.querySelector('div').appendChild(document.createElement('button')).__reactFiberTest =
+              {memoizedProps:{goalActions:list}};
+          }
+          window.reports = reports;
+        }""", trace.job)
+
+    def test_video_detail_consensus(self):
+        trace = Trace("thread", "00000000-0000-4000-8000-000000000001",
+                      "00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000003")
+        self.activity("video", trace)
+        def read():
+            return video_detail(self.page, trace, "fixture prompt", current=lambda _: True)
+        self.assertIsNone(read())
+        self.video_steps(trace)
+        path = "workspace/video-projects/"+trace.job+"/original.mp4"
+        original = {"path": path, "call": "call_"+"3"*32}
+        self.assertEqual(read(), original)
+        for changed in [path.replace(trace.job, trace.message), path+"?url=x", path+" "+path,
+                        path.replace("original", "other")]:
+            self.page.evaluate("value => reports[2].report=value", changed)
+            self.assertIsNone(read())
+        self.page.evaluate("value => reports[2].report=value", path)
+        self.assertEqual(read(), original)
+        self.page.evaluate("reports[0].report += ' video_id duplicate'")
+        self.assertIsNone(read())
 
     def test_video_reply_cannot_supply_or_replace_project(self):
         trace = Trace("thread", "00000000-0000-4000-8000-000000000001",
@@ -102,12 +143,23 @@ class ViewerTests(unittest.TestCase):
           await ready;
         }""", ["img" if image else "video", job])
         self.activity(media, trace)
+        if not image:
+            self.video_steps(trace)
+            detail = video_detail(self.page, trace, "fixture prompt", current=lambda _: True)
+            self.assertEqual(detail["path"], "workspace/video-projects/"+job+"/original.mp4")
+            self.page.evaluate("""path => {
+              const el = document.querySelector('video'), src = el.currentSrc;
+              const originalSource = '/fixture/'+path;
+              const mediaItem = {kind:'video', path:originalSource, originalSource, filename:'original.mp4'};
+              el.__reactFiberTest = {memoizedProps:{src,mediaItem,source:{url:src}},
+                                     return:{memoizedProps:{src:originalSource,goalActions:reports}}};
+            }""", detail["path"])
+            return trace, video_identifier(self.page, trace, "fixture prompt",
+                                           current=lambda thread: thread == "thread"), data
         def identify(element):
             link = mounted_activity(self.page, media, trace, "fixture prompt",
                                     current=lambda thread: thread == "thread")
             if not link or link["status"] != "success":
-                return None
-            if not image and ("call" in link or link.get("delegate") != "call_"+"2"*32):
                 return None
             return trace if element.get_attribute("data-job") == job else None
         return trace, identify, data
@@ -128,6 +180,14 @@ class ViewerTests(unittest.TestCase):
         target = self.page.locator("div img,div video").element_handle()
         transfer_original(result, observe=lambda: (proof, identify(target)),
                           source=sys.stdin.buffer, sink=sys.stdout.buffer)
+
+    @unittest.skipUnless(os.environ.get("MUSE_LOCAL_FIXTURES"), "private archives")
+    def test_video_viewer_substitution(self):
+        trace, identify, _ = self.mounted("video")
+        el = self.page.locator("video").element_handle()
+        self.assertEqual(identify(el), trace)
+        el.evaluate("n=>n.__reactFiberTest.memoizedProps.mediaItem.originalSource+='.copy'")
+        self.assertIsNone(identify(el))
 
     @unittest.skipUnless(os.environ.get("MUSE_LOCAL_FIXTURES"), "private archives")
     def test_decode_originals(self):
