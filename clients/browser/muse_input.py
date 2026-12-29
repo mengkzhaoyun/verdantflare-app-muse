@@ -156,7 +156,8 @@ def installed_submission(*, observe=None):
     reserved = {env.get(key) for key in ("MUSE_MANAGEMENT_TOKEN", "MUSE_CATALOG_PASSWORD", "ETCD_PASSWORD",
                                          "IMAGE_PROJECT_SERVICE_TOKEN", "VIDEO_PROJECT_SERVICE_TOKEN")}
     for domain in ("IMAGE", "VIDEO"):
-        for role in ("TOKEN", "LOOKUP_TOKEN", "BUDGET_TOKEN", "FRAME_TOKEN", "COLLECT_TOKEN"):
+        for role in ("TOKEN", "LOOKUP_TOKEN", "BUDGET_TOKEN", "FRAME_TOKEN", "COLLECT_TOKEN",
+                     "ORIGINAL_TOKEN", "STUDIO_TOKEN", "IMPORT_TOKEN"):
             reserved.add(env.get("MUSE_" + domain + "_" + role))
     readers = {}
     for media, (origin, token) in settings.items():
@@ -175,4 +176,9 @@ def installed_submission(*, observe=None):
     def submit(owner, source, sink):
         return serve_submission(owner, source, sink, load=load, observe=observe)
 
+    # Only a code-installed response adapter may declare supported operations.
+    # Credentials and the presence of a socket alone never advertise readiness.
+    supported = getattr(observe, "operations", ())
+    submit.operations = tuple(op for op in ("image.generate", "image.edit", "video.generate")
+                              if op.partition(".")[0] in readers and op in supported)
     return submit

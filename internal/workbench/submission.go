@@ -96,9 +96,20 @@ type ProjectImageHost struct {
 // must be live policy checks, never flags from the MCP request or desktop UI.
 type SubmissionConfig struct {
 	RecoveryConfig
-	Projects     channel.TextReaderBinding
-	Registration func(channel.Principal) channel.DesktopRegistration
-	Allowed      func(channel.Principal, string, string) bool
+	Projects         channel.TextReaderBinding
+	Registration     func(channel.Principal) channel.DesktopRegistration
+	Allowed          func(channel.Principal, string, string) bool
+	controllerPolicy bool
+}
+
+// ManagedBrowserQueue uses live registration and the installed controller's
+// response adapter. Neither an environment switch nor a status poll binds an owner.
+func ManagedBrowserQueue(db *core.Store, sc core.Scope, c Credentials, ib, vb string, recovery RecoveryConfig, projects channel.TextReaderBinding) (http.Handler, http.Handler, func(context.Context) error, error) {
+	if recovery.Discovery == nil {
+		return nil, nil, nil, core.ErrInvalid
+	}
+	cfg := SubmissionConfig{RecoveryConfig: recovery, Projects: projects, controllerPolicy: true}
+	return managedSubmission(db, sc, c, ib, vb, cfg, desktopSocket())
 }
 
 // ManagedWithSubmission returns a private single-step worker, not an HTTP
@@ -108,7 +119,7 @@ func ManagedWithSubmission(db *core.Store, sc core.Scope, c Credentials, ib, vb 
 }
 
 func managedSubmission(db *core.Store, sc core.Scope, c Credentials, ib, vb string, cfg SubmissionConfig, socket string) (http.Handler, http.Handler, func(context.Context) error, error) {
-	if !filepath.IsAbs(socket) || (cfg.Registration == nil) == (cfg.Discovery == nil) || cfg.Allowed == nil {
+	if !filepath.IsAbs(socket) || (cfg.Registration == nil) == (cfg.Discovery == nil) || (cfg.Allowed == nil) != cfg.controllerPolicy {
 		return nil, nil, nil, core.ErrInvalid
 	}
 	history, err := channel.NewTextLookup(sc, cfg.Account, cfg.Readers)
@@ -190,10 +201,29 @@ func managedSubmission(db *core.Store, sc core.Scope, c Credentials, ib, vb stri
 	d.attach = func(ctx context.Context, s *recoverySession, proof string) error {
 		h := host
 		h.Allowed = func(p channel.Principal, model, op string) bool {
-			return d.session.Load() == s && cfg.Allowed(p, model, op)
+			if d.session.Load() != s {
+				return false
+			}
+			if !cfg.controllerPolicy {
+				return cfg.Allowed(p, model, op)
+			}
+			if p.Scope != sc || model != "muse-"+string(p.Media)+"-2" || (op == "image.edit" && projects == nil) {
+				return false
+			}
+			if _, ok := cfg.Readers[p.Media]; !ok {
+				return false
+			}
+			check, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_, status := controllerRevision(check, client, payload, s.verification, op)
+			return status == http.StatusOK && d.session.Load() == s
 		}
 		h.Open = func(ctx context.Context, r core.Request) (io.ReadWriteCloser, []byte, []core.ReferenceData, error) {
-			revision, status := idleRevision(ctx, client, payload, s.verification)
+			operation := ""
+			if cfg.controllerPolicy {
+				operation = string(r.Media) + "." + r.Operation
+			}
+			revision, status := controllerRevision(ctx, client, payload, s.verification, operation)
 			if status != http.StatusOK || d.session.Load() != s {
 				return nil, nil, nil, core.ErrAccess
 			}

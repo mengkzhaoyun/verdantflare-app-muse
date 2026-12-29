@@ -33,6 +33,12 @@ func testController(t *testing.T, sc core.Scope, c Credentials, proof string) (s
 	controller := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		v := map[string]any{"open": false, "state": "idle", "checked_at": 1, "proxy": true, "revision": rev, "verification_id": verified}
 		switch state.Load() {
+		case "adapter":
+			v["sender_operations"] = []string{"image.generate", "video.generate"}
+		case "duplicate":
+			v["sender_operations"] = []string{"image.generate", "video.generate", "image.generate"}
+		case "unsupported":
+			v["sender_operations"] = []string{"image.edit"}
 		case "busy":
 			v["open"] = true
 		case "offline":

@@ -83,6 +83,7 @@ class InstallationTests(unittest.TestCase):
                         dict(MUSE_VIDEO_INPUT_TOKEN=""), dict(MUSE_VIDEO_INPUT_TOKEN="i"*32),
                         dict(MUSE_VIDEO_LOOKUP_TOKEN="i"*32), dict(MUSE_IMAGE_FRAME_TOKEN="v"*32),
                         dict(MUSE_VIDEO_TOKEN="v"*32), dict(IMAGE_PROJECT_SERVICE_TOKEN="v"*32),
+                        dict(MUSE_IMAGE_ORIGINAL_TOKEN="i"*32), dict(MUSE_IMAGE_IMPORT_TOKEN="v"*32),
                         dict(MUSE_MANAGEMENT_TOKEN="i"*32), dict(MUSE_IMAGE_INPUT_ORIGIN="http://image")):
             with patch.dict("os.environ", {**self.env, **changes}, clear=True) as env:
                 with self.assertRaises(ValueError):
@@ -105,6 +106,16 @@ class InstallationTests(unittest.TestCase):
                                  project="project", account="account"))
             with self.assertRaises(ComposerStopped):
                 load(media="other")
+
+    def test_only_supported_installed_domains_advertise_operations(self):
+        def observe():
+            pass
+        with patch.dict("os.environ", self.env, clear=True):
+            self.assertEqual(installed_submission(observe=observe).operations, ())
+        observe.operations = ("image.generate", "video.generate", "image.unknown")
+        del self.env["MUSE_VIDEO_INPUT_TOKEN"], self.env["MUSE_VIDEO_INPUT_ORIGIN"]
+        with patch.dict("os.environ", self.env, clear=True):
+            self.assertEqual(installed_submission(observe=observe).operations, ("image.generate",))
 
     def test_image_only_never_falls_back_for_video(self):
         del self.env["MUSE_VIDEO_INPUT_TOKEN"], self.env["MUSE_VIDEO_INPUT_ORIGIN"]

@@ -205,14 +205,13 @@ func testManagedCreate(t *testing.T, target core.Media) {
 			bindings[media] = channel.TextReaderBinding{Origin: origin, Token: readToken}
 			cfg := SubmissionConfig{RecoveryConfig: RecoveryConfig{Account: account, Readers: bindings}, Registration: func(channel.Principal) channel.DesktopRegistration {
 				return channel.DesktopRegistration{Channel: "muse", LeaseValid: true, Capabilities: []channel.DesktopDeclaration{{ID: "test." + string(media), Media: media, Model: model, Operation: op, State: "enabled"}}}
-			}, Allowed: func(p channel.Principal, m, o string) bool {
-				return p.Scope == sc && p.Media == media && m == model && o == op
-			},
+			}, controllerPolicy: true,
 			}
 			if withFrame {
 				cfg.Frame = channel.TextReaderBinding{Origin: frameOrigin, Token: frameToken}
 			}
 			socket, state, verify := testController(t, sc, c, proof)
+			state.Store("adapter")
 			ui, api, step, err := managedSubmission(db, sc, c, key(), key(), cfg, socket)
 			check(t, err)
 			if step(ctx) != core.ErrAccess {
@@ -434,13 +433,13 @@ func testManagedCreate(t *testing.T, target core.Media) {
 					t.Fatal("revoked task dispatched")
 				}
 				denyAt.Store(0)
-				for _, bad := range []string{"busy", "stale", "offline", "missing"} {
+				for _, bad := range []string{"busy", "stale", "offline", "missing", "idle", "unsupported", "duplicate"} {
 					state.Store(bad)
 					if step(ctx) != core.ErrAccess {
 						t.Fatal("invalid controller state", bad)
 					}
 				}
-				state.Store("idle")
+				state.Store("adapter")
 				listener, e := net.Listen("unix", filepath.Join(filepath.Dir(socket), "submit.sock"))
 				check(t, e)
 				defer listener.Close()

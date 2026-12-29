@@ -17,7 +17,7 @@ import (
 )
 
 func serveManaged(ctx context.Context, db *core.Store, sc core.Scope) error {
-	management, execution, err := managedRoutes(db, sc)
+	management, execution, step, err := managedRoutes(db, sc)
 	if err != nil {
 		return err
 	}
@@ -49,6 +49,9 @@ func serveManaged(ctx context.Context, db *core.Store, sc core.Scope) error {
 	if err != nil {
 		return errors.New("invalid order listener configuration")
 	}
+	if step != nil && orders == nil {
+		return core.ErrInvalid
+	}
 	var orderAPI http.Handler
 	if orders != nil {
 		defer orders.Close()
@@ -75,12 +78,22 @@ func serveManaged(ctx context.Context, db *core.Store, sc core.Scope) error {
 		}()
 		defer func() { stop(); <-stopped }()
 	}
+	run, stopQueue := context.WithCancel(ctx)
+	if step != nil {
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			runDesktopQueue(run, 3*time.Second, step)
+		}()
+		defer func() { <-stopped }()
+	}
 	log.Printf("Muse execution=%s management=%s", api.Addr(), ui.Addr())
 	select {
 	case <-ctx.Done():
 	case <-done:
 		err = errors.New("managed listener stopped")
 	}
+	stopQueue()
 	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, s := range servers {
@@ -111,7 +124,31 @@ func orderListener(host string) (net.Listener, error) {
 	})
 }
 
-func managedRoutes(db *core.Store, sc core.Scope) (http.Handler, http.Handler, error) {
+// Wait for each step before scheduling the next one. Only the ledger can
+// select a queued order. Claimed or uncertain calls cannot be dispatched again.
+func runDesktopQueue(ctx context.Context, interval time.Duration, step func(context.Context) error) {
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			if ctx.Err() != nil {
+				return
+			}
+			err := step(ctx)
+			delay := interval
+			if err != nil && !errors.Is(err, core.ErrBusy) && !errors.Is(err, core.ErrMissing) && !errors.Is(err, core.ErrAccess) {
+				// An unavailable host must not produce a tight retry loop.
+				delay = 10 * interval
+			}
+			timer.Reset(delay)
+		}
+	}
+}
+
+func managedRoutes(db *core.Store, sc core.Scope) (http.Handler, http.Handler, func(context.Context) error, error) {
 	c := workbench.Credentials{
 		Station: os.Getenv("MUSE_STATION"), Management: os.Getenv("MUSE_MANAGEMENT_TOKEN"),
 		Image: os.Getenv("MUSE_IMAGE_TOKEN"), Video: os.Getenv("MUSE_VIDEO_TOKEN"),
@@ -135,10 +172,26 @@ func managedRoutes(db *core.Store, sc core.Scope) (http.Handler, http.Handler, e
 		cfg.Discovery = &channel.Discovery{Endpoint: os.Getenv("CHANNEL_DISCOVERY_ETCD_URL"), ScopeID: os.Getenv("CHANNEL_DISCOVERY_SCOPE_ID"), Username: os.Getenv("ETCD_USERNAME"), Password: os.Getenv("ETCD_PASSWORD")}
 	}
 	cfg.Frame = channel.TextReaderBinding{Origin: os.Getenv("MUSE_IMAGE_FRAME_ORIGIN"), Token: os.Getenv("MUSE_IMAGE_FRAME_TOKEN")}
-	if len(cfg.Collectors) == 0 && len(cfg.Readers) == 0 && cfg.Discovery == nil && cfg.Frame == (channel.TextReaderBinding{}) {
-		return workbench.ManagedWithBudget(db, sc, c, imageBudget, videoBudget)
+	projects := channel.TextReaderBinding{Origin: os.Getenv("MUSE_IMAGE_ORIGINAL_ORIGIN"), Token: os.Getenv("MUSE_IMAGE_ORIGINAL_TOKEN")}
+	switch os.Getenv("MUSE_SUBMISSION") {
+	case "":
+		if projects != (channel.TextReaderBinding{}) {
+			return nil, nil, nil, core.ErrInvalid
+		}
+	case "managed":
+		if os.Getenv("MUSE_ORDER_TLS_PORT") == "" || os.Getenv("MUSE_DESKTOP") != "enabled" || len(cfg.Readers) == 0 {
+			return nil, nil, nil, core.ErrInvalid
+		}
+		return workbench.ManagedBrowserQueue(db, sc, c, imageBudget, videoBudget, cfg, projects)
+	default:
+		return nil, nil, nil, core.ErrInvalid
 	}
-	return workbench.ManagedWithRecovery(db, sc, c, imageBudget, videoBudget, cfg)
+	if len(cfg.Collectors) == 0 && len(cfg.Readers) == 0 && cfg.Discovery == nil && cfg.Frame == (channel.TextReaderBinding{}) {
+		ui, api, e := workbench.ManagedWithBudget(db, sc, c, imageBudget, videoBudget)
+		return ui, api, nil, e
+	}
+	ui, api, e := workbench.ManagedWithRecovery(db, sc, c, imageBudget, videoBudget, cfg)
+	return ui, api, nil, e
 }
 
 func catalogPublisher(sc core.Scope) (*channel.CatalogPublisher, error) {
@@ -174,7 +227,7 @@ func isolatedCatalogPassword(password string) bool {
 		return false
 	}
 	for _, prefix := range []string{"MUSE_IMAGE_", "MUSE_VIDEO_"} {
-		for _, role := range []string{"TOKEN", "BUDGET_TOKEN", "LOOKUP_TOKEN", "INPUT_TOKEN", "COLLECT_TOKEN"} {
+		for _, role := range []string{"TOKEN", "BUDGET_TOKEN", "LOOKUP_TOKEN", "INPUT_TOKEN", "COLLECT_TOKEN", "ORIGINAL_TOKEN", "STUDIO_TOKEN", "IMPORT_TOKEN"} {
 			if password == os.Getenv(prefix+role) {
 				return false
 			}

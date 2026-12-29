@@ -64,6 +64,23 @@ class DesktopTests(unittest.TestCase):
             self.assertNotIn("email", data)
         return data
 
+    def test_operations_require_idle_current_binding_and_live_sender(self):
+        import threading
+        self.ctrl.sender_operations = ("image.generate",)
+        self.assertNotIn("sender_operations", self.call("status"))
+        self.call("open")
+        self.call("check")
+        self.call("confirm")
+        self.assertNotIn("sender_operations", self.call("status"))
+        self.call("close")
+        self.assertEqual(self.call("status")["sender_operations"], ("image.generate",))
+        self.ctrl.worker_cancel = threading.Event()
+        self.ctrl.worker_cancel.set()
+        self.assertNotIn("sender_operations", self.call("status"))
+        self.ctrl.worker_cancel = None
+        self.ctrl.sender_operations = ()
+        self.assertNotIn("sender_operations", self.call("status"))
+
     def test_owner_email_is_complete_and_memory_only(self):
         email = "Sample+Owner@example.invalid"
         self.viewer.address.return_value = email

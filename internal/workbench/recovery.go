@@ -233,6 +233,10 @@ func (d *desktopRecovery) operation(client *http.Client, scope string, frame boo
 // Both recovery and new orders must consult the controller after takeover.
 // An omitted open field is not evidence that the viewer has closed.
 func idleRevision(ctx context.Context, client *http.Client, payload []byte, verification string) (string, int) {
+	return controllerRevision(ctx, client, payload, verification, "")
+}
+
+func controllerRevision(ctx context.Context, client *http.Client, payload []byte, verification, operation string) (string, int) {
 	req, err := http.NewRequestWithContext(ctx, "POST", "http://controller/status", bytes.NewReader(payload))
 	if err != nil {
 		return "", http.StatusServiceUnavailable
@@ -243,13 +247,14 @@ func idleRevision(ctx context.Context, client *http.Client, payload []byte, veri
 	}
 	defer res.Body.Close()
 	var current struct {
-		Open           *bool  `json:"open"`
-		Session        string `json:"session_id"`
-		Revision       string `json:"revision"`
-		State          string `json:"state"`
-		Proxy          bool   `json:"proxy"`
-		Checked        int64  `json:"checked_at"`
-		VerificationID string `json:"verification_id"`
+		Open           *bool    `json:"open"`
+		Session        string   `json:"session_id"`
+		Revision       string   `json:"revision"`
+		State          string   `json:"state"`
+		Proxy          bool     `json:"proxy"`
+		Checked        int64    `json:"checked_at"`
+		VerificationID string   `json:"verification_id"`
+		Operations     []string `json:"sender_operations"`
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 2049))
 	if err != nil || len(raw) > 2048 || res.StatusCode != 200 || json.Unmarshal(raw, &current) != nil ||
@@ -257,6 +262,18 @@ func idleRevision(ctx context.Context, client *http.Client, payload []byte, veri
 		current.Checked <= 0 || !current.Proxy || !sessionID.MatchString(current.Revision) ||
 		current.VerificationID != verification || !sessionID.MatchString(verification) {
 		return "", http.StatusConflict
+	}
+	if operation != "" {
+		seen := map[string]bool{}
+		for _, op := range current.Operations {
+			if seen[op] || (op != "image.generate" && op != "image.edit" && op != "video.generate") {
+				return "", http.StatusConflict
+			}
+			seen[op] = true
+		}
+		if !seen[operation] {
+			return "", http.StatusConflict
+		}
 	}
 	return current.Revision, http.StatusOK
 }

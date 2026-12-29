@@ -319,6 +319,7 @@ class Controller:
         self.revision = str(uuid4())
         self.state, self.checked, self.last, self.online = "idle", 0, 0, False
         self.scope = None
+        self.sender_operations = ()
         self.verification_id = ""
         self.binding_unsynced = False
         self.salt = secrets.token_hex(32)
@@ -442,6 +443,10 @@ class Controller:
             reply["reason"] = self.viewer.reason
         if self.checked and self.state in ("verified", "idle"):
             reply["verification_id"] = self.verification_id
+        if (action == "status" and self.state == "idle" and self.checked and self.verification_id
+                and self.online and not self.session and self.sender_operations
+                and (self.worker_cancel is None or not self.worker_cancel.is_set())):
+            reply["sender_operations"] = self.sender_operations
         if self.state == "verified" and self.proof:
             reply["account_proof"] = self.proof
         return 200, reply
@@ -497,6 +502,9 @@ def private_workers(owner, collect, *, submit=None):
             worker.start()
             stack.callback(worker.join)
             stack.callback(server.shutdown)
+        if owner is not None:
+            owner.sender_operations = getattr(submit, "operations", ())
+            stack.callback(setattr, owner, "sender_operations", ())
         yield
 
 

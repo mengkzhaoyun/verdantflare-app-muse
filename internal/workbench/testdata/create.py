@@ -98,10 +98,10 @@ if mode in ("lookup", "input", "frame"):
         identity = dict(version_id="vfa1_" + ref["version_id"], project_id=project, actor_user_id=user)
         connect = sqlite3.connect
         opens = []
-        def readonly(uri, *args, **kwargs):
-            assert kwargs.get("uri") and str(uri).endswith("?mode=ro"), "frame reader opened writable database"
-            opens.append(uri)
-            return connect(uri, *args, **kwargs)
+        def readonly(database, *args, **kwargs):
+            assert kwargs.get("uri") and str(database).endswith("?mode=ro"), "frame reader opened writable database"
+            opens.append(database)
+            return connect(database, *args, **kwargs)
         with patch("sqlite3.connect", readonly):
             reader.read_result(task, 0)
         assert len(opens) >= 4
