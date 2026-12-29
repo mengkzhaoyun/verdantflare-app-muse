@@ -8,20 +8,21 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "clients/browser"))
 from test_muse_composer import HTML
-from muse_composer import Trace
+import os
+from muse_composer import Attachment, Trace
 from muse_desktop import Controller, Viewer
-from muse_worker import managed_session
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "clients/python"))
+from muse_task import TextScope, validate_record
+from muse_orders import Orders
+from muse_dispatch import DesktopStream, dispatch_task
+from types import SimpleNamespace
+from hashlib import sha256
 from muse_response import observe_submission
 from playwright.sync_api import sync_playwright
 
 
-def exchange(event):
-    print(json.dumps(event), flush=True)
-    return input() == "ok"
-
-
 def run(pw, root, media):
-    scope = "1" * 64
+    scope = sha256(b'["org","owner","project"]').hexdigest()
     folder = root / scope
     (folder / "profile").mkdir(parents=True)
     owner = Controller(root, Viewer(), lambda: True)
@@ -65,17 +66,46 @@ def run(pw, root, media):
                                       lambda res: Trace(**res.json()), timeout=3000)
         return subscribe
 
-    def pin(receipt):
-        return len(requests) == 1 and exchange({"trace": asdict(receipt)})
+    account = input()
+    model = "muse-" + media + "-2"
+    image = media == "image"
+    params = {"engine" if image else "route": "muse", "project_id": "project",
+              "model": model, "prompt": payload["message"]}
+    attachments = ()
+    if sys.argv[2] == "first-frame":
+        data = (Path(os.environ["MUSE_LOCAL_FIXTURES"]) / "I5-iceland.webp").read_bytes()
+        digest = sha256(data).hexdigest()
+        artifact = "vfa1_11111111-1111-7111-8111-111111111111"
+        params.update(artifact_id=artifact, duration_seconds=5,
+                      image_output=dict(artifact_id=artifact, image_task="imgtask-1111111111111111",
+                                        slot=0, sha256=digest))
+        attachments = (Attachment(data, "image/webp", digest),)
 
-    def claim(kind, message, files):
-        return not files and exchange({"media": kind, "message": message})
+    def verify(box, expected_files):
+        hashes = box.locator("input").evaluate("""async n => Promise.all([...n.files].map(async f =>
+          Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",await f.arrayBuffer())),
+            b=>b.toString(16).padStart(2,"0")).join("")))""")
+        return hashes == [item.digest for item in expected_files]
+
+    expected = Orders._intent(task="task-composer", key="composer", account=account,
+                              model=model, operation="generate", parameters=params)
+    authority = dict(organization_id="org", user_id="owner")
+    record = SimpleNamespace(project_id="project", task_id="task-composer", video_task_id="task-composer",
+                             engine="muse", service="muse", model=model, idempotency_key="composer",
+                             request=params, request_params=dict(params, channel_authority=authority),
+                             authority=authority, input_digest=expected["input_sha256"])
+    task = validate_record(record, media, TextScope("org", "owner", "project"), account, expected)
+
+    class TestStream(DesktopStream):
+        def send(self, event):
+            if event[1] == "done" and sys.argv[2] == "disconnect":
+                return
+            super().send(event)
 
     with patch.object(Viewer, "launch", launch):
-        with managed_session(owner, scope, media=media, claim=claim, observe=observe, pin=pin,
-                             check_account=lambda proof: exchange({"proof": proof})) as sender:
-            if exchange({"ready": True}):
-                sender.send_once(payload["message"])
+        dispatch_task(owner, task, observe=observe, stream=TestStream(sys.stdin, sys.stdout),
+                      attachments=attachments, verify_files=verify,
+                      render=lambda t: t.arguments()["parameters"]["prompt"])
     assert len(requests) == 1 and owner.worker_cancel is None
 
 

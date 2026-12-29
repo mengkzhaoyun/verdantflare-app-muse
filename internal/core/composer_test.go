@@ -1,92 +1,27 @@
 package core
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
 
-type composerSession struct {
-	*sessionFixture
-	store   *Store
-	request Request
-	trace   WebsiteTrace
-	dec     *json.Decoder
-	in      io.Writer
+type browserPipe struct {
+	io.ReadCloser
+	io.WriteCloser
 }
 
-func (f *composerSession) Inspect(ctx context.Context) (WebsiteReadiness, error) {
-	f.inspections++
-	verified := false
-	for {
-		var event struct {
-			Proof string
-			Ready bool
-		}
-		if err := f.dec.Decode(&event); err != nil {
-			return WebsiteReadiness{}, err
-		}
-		if event.Ready && verified {
-			return f.ready, nil
-		}
-		if err := f.store.CheckDesktopCall(ctx, f.request, f.ready.CallID, event.Proof, Queued); err != nil {
-			return WebsiteReadiness{}, err
-		}
-		verified = true
-		if _, err := io.WriteString(f.in, "ok\n"); err != nil {
-			return WebsiteReadiness{}, err
-		}
-	}
-}
-
-func (f *composerSession) Submit(ctx context.Context, w WebsiteIntent, _ []byte, _ []ReferenceData, pin PinReceipt) (WebsiteAcceptance, error) {
-	f.sends++
-	if _, err := io.WriteString(f.in, "ok\n"); err != nil {
-		return WebsiteAcceptance{}, err
-	}
-	claimed := false
-	var proof string
-	for {
-		var event struct {
-			Proof   string
-			Media   Media
-			Message string
-			Trace   *WebsiteTrace
-		}
-		if err := f.dec.Decode(&event); err == io.EOF {
-			break
-		} else if err != nil {
-			return WebsiteAcceptance{}, err
-		}
-		if event.Proof != "" {
-			proof = event.Proof
-		}
-		if err := f.store.CheckDesktopCall(ctx, f.request, w.CallID, proof, Unknown); err != nil {
-			return WebsiteAcceptance{}, err
-		}
-		switch {
-		case event.Proof != "":
-		case !claimed && event.Media == w.Media && hash([]byte(event.Message)) == w.InputHash:
-			claimed = true
-		case claimed && event.Trace != nil && f.trace.Job == "":
-			if err := pin(WebsiteAcceptance{WebsiteIntent: w, Job: event.Trace.Job}, *event.Trace); err != nil {
-				return WebsiteAcceptance{}, err
-			}
-			f.trace = *event.Trace
-		default:
-			return WebsiteAcceptance{}, ErrConflict
-		}
-		if _, err := io.WriteString(f.in, "ok\n"); err != nil {
-			return WebsiteAcceptance{}, err
-		}
-	}
-	// Lose the final answer after a synchronous pin.
-	return WebsiteAcceptance{}, io.ErrUnexpectedEOF
+func (p browserPipe) Close() error {
+	p.WriteCloser.Close()
+	return p.ReadCloser.Close()
 }
 
 func TestComposerLedger(t *testing.T) {
@@ -94,57 +29,188 @@ func TestComposerLedger(t *testing.T) {
 		t.Skip("requires Playwright")
 	}
 	for _, media := range []Media{Image, Video} {
-		t.Run(string(media), func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "orders.db")
-			s := database(t, path)
-			ctx := t.Context()
-			r := request(media, "composer")
-			// Deterministic offline binding for sample@example.invalid and a zero salt.
-			const proof = "2183e51b628725b7f9e177be0575704c03cf625a6a8002ade381f7bb1bb2bb66"
+		modes := []string{"normal", "disconnect"}
+		if media == Video && os.Getenv("MUSE_LOCAL_FIXTURES") != "" {
+			modes = append(modes, "first-frame")
+		}
+		for _, mode := range modes {
+			t.Run(string(media)+"-"+mode, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "orders.db")
+				s := database(t, path)
+				ctx := t.Context()
+				r := request(media, "composer")
+				// Deterministic offline binding for sample@example.invalid and a zero salt.
+				const proof = "2183e51b628725b7f9e177be0575704c03cf625a6a8002ade381f7bb1bb2bb66"
+				account, err := desktopAccount(r.Scope, proof)
+				must(t, err)
+				must(t, s.BindDesktopAccount(ctx, r.Scope, proof))
+				must(t, s.SetGrant(ctx, r.Org, account, media, true))
+				r.Account = account
+				r.Model = "muse-" + string(media) + "-2"
+				parameters := map[string]any{map[Media]string{Image: "engine", Video: "route"}[media]: "muse",
+					"project_id": "project", "model": r.Model, "prompt": "test prompt"}
+				var source []byte
+				if mode == "first-frame" {
+					source, err = os.ReadFile(filepath.Join(os.Getenv("MUSE_LOCAL_FIXTURES"), "I5-iceland.webp"))
+					must(t, err)
+					must(t, s.SetGrant(ctx, r.Org, account, Image, true))
+					parent := request(Image, "source")
+					parent.Account = account
+					parent.Model = "muse-image-2"
+					base := start(t, s, parent)
+					must(t, s.RecordReceipt(ctx, base, "parent-job", ""))
+					must(t, s.Manifest(ctx, base, "parent-job", []Original{original(Image, source)}))
+					must(t, s.Deliver(ctx, base, "parent-job", 0, source))
+					r.Source = &ImageSource{ID: base.ID, SHA256: hash(source)}
+					parameters["artifact_id"] = "vfa1_11111111-1111-7111-8111-111111111111"
+					parameters["duration_seconds"] = 5
+					parameters["image_output"] = map[string]any{"slot": 0, "sha256": hash(source), "image_task": "imgtask-1111111111111111", "artifact_id": parameters["artifact_id"]}
+				}
+				params, err := json.Marshal(parameters)
+				must(t, err)
+				r.InputHash = hash(params)
+				_, err = s.Enqueue(ctx, r)
+				must(t, err)
+				run, cancel := context.WithTimeout(ctx, 40*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(run, "python", "-B", "-X", "utf8", "testdata/composer.py", string(media), mode)
+				cmd.Stderr = os.Stderr
+				out, err := cmd.StdoutPipe()
+				must(t, err)
+				in, err := cmd.StdinPipe()
+				must(t, err)
+				defer in.Close()
+				must(t, cmd.Start())
+				defer func() {
+					if cmd.ProcessState == nil {
+						in.Close()
+						cancel()
+						cmd.Wait()
+					}
+				}()
+				_, err = io.WriteString(in, account+"\n")
+				must(t, err)
+				pipe := browserPipe{out, in}
+				err = s.DispatchDesktop(run, r, nil, nil, pipe)
+				if mode != "disconnect" {
+					must(t, err)
+				} else {
+					expect(t, err, io.ErrUnexpectedEOF)
+				}
+				must(t, cmd.Wait())
+				must(t, s.Close())
+				s = database(t, path)
+				expect(t, s.DispatchDesktop(ctx, r, nil, nil, pipe), ErrState)
+				c, err := s.ByKey(ctx, r.Scope, r.Key)
+				must(t, err)
+				trace := WebsiteTrace{Thread: "thread", Message: "00000000-0000-4000-8000-000000000001", Execution: "00000000-0000-4000-8000-000000000002", Job: "call_11111111111111111111111111111111"}
+				if media == Video {
+					trace.Job = "00000000-0000-4000-8000-000000000003"
+				}
+				if mode == "disconnect" {
+					if c.State != Unknown {
+						t.Fatal("lost claim")
+					}
+					b := c.Binding(r.Scope)
+					wrong := trace
+					wrong.Thread = "other"
+					expect(t, s.ReconcileReceipt(ctx, b, wrong), ErrConflict)
+					must(t, s.ReconcileReceipt(ctx, b, trace))
+				}
+				c, err = s.ByKey(ctx, r.Scope, r.Key)
+				must(t, err)
+				if c.State != Running || c.Job != trace.Job {
+					t.Fatal("original job not recovered")
+				}
+			})
+		}
+	}
+}
+
+func TestDesktopDispatchGuards(t *testing.T) {
+	for _, mode := range []string{"wrong-task", "wrong-media", "wrong-digest", "wrong-owner", "revoked", "cancel", "extra-file", "pin-before-claim", "wrong-final"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			s := database(t, filepath.Join(t.TempDir(), "orders.db"))
+			r := request(Image, "guard")
+			proof := strings.Repeat("1", 64)
 			account, err := desktopAccount(r.Scope, proof)
 			must(t, err)
-			must(t, s.BindDesktopAccount(ctx, r.Scope, proof))
-			must(t, s.SetGrant(ctx, r.Org, account, media, true))
 			r.Account = account
-			r.Model = "muse-" + string(media) + "-2"
-			run, cancel := context.WithTimeout(ctx, 40*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(run, "python", "-B", "-X", "utf8", "testdata/composer.py", string(media))
-			cmd.Stderr = os.Stderr
-			out, err := cmd.StdoutPipe()
+			r.Model = "muse-image-2"
+			must(t, s.BindDesktopAccount(ctx, r.Scope, proof))
+			must(t, s.SetGrant(ctx, r.Org, account, Image, true))
+			_, err = s.Enqueue(ctx, r)
 			must(t, err)
-			in, err := cmd.StdinPipe()
-			must(t, err)
-			defer in.Close()
-			must(t, cmd.Start())
-			defer func() {
-				if cmd.ProcessState == nil {
-					in.Close()
-					cancel()
-					cmd.Wait()
+			host, worker := net.Pipe()
+			defer worker.Close()
+			must(t, worker.SetDeadline(time.Now().Add(4*time.Second)))
+			result := make(chan error, 1)
+			go func() { result <- s.DispatchDesktop(ctx, r, nil, nil, host) }()
+			enc, dec := json.NewEncoder(worker), bufio.NewReader(worker)
+			send := func(event []string, ok bool) {
+				t.Helper()
+				must(t, enc.Encode(event))
+				line, e := dec.ReadString('\n')
+				if ok && (e != nil || line != "ok\n") {
+					t.Fatal("missing acknowledgement", e)
 				}
-			}()
-			f := &composerSession{sessionFixture: queuedSession(t, s, r), store: s, request: r,
-				dec: json.NewDecoder(out), in: in}
-			expect(t, s.DispatchWebsite(ctx, r, nil, nil, f), io.ErrUnexpectedEOF)
-			must(t, cmd.Wait())
-			must(t, s.Close())
-			s = database(t, path)
-			expect(t, s.DispatchWebsite(ctx, r, nil, nil, f), ErrState)
-			c, err := s.ByKey(ctx, r.Scope, r.Key)
-			must(t, err)
-			if c.State != Unknown || f.trace.Job == "" || f.sends != 1 || f.inspections != 1 {
-				t.Fatal("lost claim or receipt")
+				if !ok && (e != io.EOF || line != "") {
+					t.Fatal("unexpected acknowledgement", e)
+				}
 			}
-			b := c.Binding(r.Scope)
-			wrong := f.trace
-			wrong.Thread = "other"
-			expect(t, s.ReconcileReceipt(ctx, b, wrong), ErrConflict)
-			must(t, s.ReconcileReceipt(ctx, b, f.trace))
-			c, err = s.ByKey(ctx, r.Scope, r.Key)
+			ready := []string{proof, "ready", r.Org, r.User, r.Project, r.DomainTask, r.Key, account, string(r.Media), r.Model, r.Operation, r.InputHash}
+			state, want := Queued, ErrConflict
+			switch mode {
+			case "wrong-task":
+				ready[5] = "other"
+			case "wrong-media":
+				ready[8] = "video"
+			case "wrong-digest":
+				ready[11] = hash([]byte("other"))
+			case "wrong-owner":
+				ready[0] = strings.Repeat("2", 64)
+				want = ErrAccess
+			case "revoked":
+				send([]string{proof, "check"}, true)
+				must(t, s.SetGrant(ctx, r.Org, account, Image, false))
+				want = ErrState
+				state = Cancelled
+			case "cancel":
+				send([]string{proof, "check"}, true)
+				cancel()
+				want = context.Canceled
+			default:
+				send(ready, true)
+				state = Unknown
+				job := "call_" + strings.Repeat("a", 32)
+				pin := []string{proof, "pin", "thread", "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002", job}
+				switch mode {
+				case "extra-file":
+					send([]string{proof, "claim", r.InputHash, hash([]byte("other"))}, false)
+				case "pin-before-claim":
+					send(pin, false)
+				case "wrong-final":
+					send([]string{proof, "claim", r.InputHash}, true)
+					send(pin, true)
+					send([]string{proof, "done", "call_" + strings.Repeat("b", 32)}, false)
+				}
+			}
+			if state != Unknown && mode != "cancel" {
+				send(ready, false)
+			}
+			expect(t, <-result, want)
+			c, err := s.ByKey(t.Context(), r.Scope, r.Key)
 			must(t, err)
-			if c.State != Running || c.Job != f.trace.Job {
-				t.Fatal("original job not recovered")
+			if state == Cancelled {
+				if c.State != Cancelled || c.Reason != "revoked" || c.Accepted == nil || *c.Accepted || c.Job != "" {
+					t.Fatal("revocation lost")
+				}
+				return
+			}
+			if c.Job != "" || c.Accepted != nil || c.State != state {
+				t.Fatal("incorrect state", c.State)
 			}
 		})
 	}
