@@ -1,0 +1,66 @@
+package channel
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/verdantflarehub/verdantflare-app-muse/internal/core"
+)
+
+func TestTextLookupIsolation(t *testing.T) {
+	sc := core.Scope{Org: "org", User: "owner", Project: "project"}
+	key := strings.Repeat("x", 32)
+	for _, origin := range []string{"http://remote", "https://user@host", "https://host/path", "http://127.0.0.1:65536", "https://host?x"} {
+		if _, err := NewTextLookup(sc, "account", map[core.Media]TextReaderBinding{core.Image: {origin, key}}); err == nil {
+			t.Fatal("invalid origin")
+		}
+	}
+	if _, err := NewTextLookup(sc, "account", map[core.Media]TextReaderBinding{core.Image: {"https://images", key}, core.Video: {"https://videos", key}}); err == nil {
+		t.Fatal("shared credential")
+	}
+	for _, fault := range []string{"redirect", "wrong-user", "wrong-task", "extra", "oversize", "malformed"} {
+		t.Run(fault, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/internal/muse/text-intent" {
+					t.Error("followed redirect")
+					return
+				}
+				var echo []string
+				if json.NewDecoder(r.Body).Decode(&echo) != nil || len(echo) != 7 {
+					t.Error("bad request")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				in := intent{1, "task", "key", "account", "muse-image-2", "generate", strings.Repeat("a", 64)}
+				switch fault {
+				case "redirect":
+					http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
+					return
+				case "wrong-user":
+					echo[2] = "other"
+				case "wrong-task":
+					in.Task = "other"
+				case "extra":
+					json.NewEncoder(w).Encode([]any{echo, in, "extra"})
+					return
+				case "oversize":
+					w.Write([]byte(strings.Repeat(" ", 8192)))
+				case "malformed":
+					in.Digest = "x"
+				}
+				json.NewEncoder(w).Encode([]any{echo, in})
+			}))
+			defer server.Close()
+			lookup, err := NewTextLookup(sc, "account", map[core.Media]TextReaderBinding{core.Image: {server.URL, key}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = lookup(t.Context(), Principal{sc, core.Image}, "task"); err == nil {
+				t.Fatal("bad response accepted")
+			}
+		})
+	}
+}

@@ -1,6 +1,7 @@
 package workbench
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -59,6 +60,32 @@ func TestManagedCreate(t *testing.T) {
 				}
 				return json.Unmarshal(data, out)
 			}
+			readToken := key()
+			reader := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "testdata/create.py", string(media), work, "lookup")
+			reader.Stderr = os.Stderr
+			in, err := reader.StdinPipe()
+			check(t, err)
+			out, err := reader.StdoutPipe()
+			check(t, err)
+			check(t, reader.Start())
+			defer func() {
+				in.Close()
+				if e := reader.Wait(); e != nil {
+					t.Error("reader failed", e)
+				}
+			}()
+			check(t, json.NewEncoder(in).Encode(map[string]string{"account": account, "token": readToken}))
+			lines := bufio.NewScanner(out)
+			if !lines.Scan() {
+				t.Fatal("lookup unavailable")
+			}
+			origin := lines.Text()
+			bindings := map[core.Media]channel.TextReaderBinding{media: {Origin: origin, Token: readToken}}
+			lookup, err := channel.NewTextLookup(sc, account, bindings)
+			check(t, err)
+			bindings[media] = channel.TextReaderBinding{Origin: origin, Token: token}
+			wrong, err := channel.NewTextLookup(sc, account, bindings)
+			check(t, err)
 			model := "muse-" + string(media) + "-2"
 			op := string(media) + ".generate"
 			host := channel.DesktopHost{Account: account, Registration: func(channel.Principal) channel.DesktopRegistration {
@@ -66,14 +93,7 @@ func TestManagedCreate(t *testing.T) {
 			}, Allowed: func(p channel.Principal, m, o string) bool {
 				return p.Scope == sc && p.Media == media && m == model && o == op
 			},
-				Lookup: func(ctx context.Context, p channel.Principal, id string) (channel.ProjectTask, error) {
-					var task channel.ProjectTask
-					if p.Scope != sc || p.Media != media {
-						return task, core.ErrAccess
-					}
-					e := run(ctx, "lookup", map[string]string{"task": id, "account": account}, &task)
-					return task, e
-				}, Open: func(context.Context, core.Request) (io.ReadWriteCloser, []byte, []core.ReferenceData, error) {
+				Lookup: lookup, Open: func(context.Context, core.Request) (io.ReadWriteCloser, []byte, []core.ReferenceData, error) {
 					t.Error("creation launched a browser")
 					return nil, nil, nil, core.ErrAccess
 				}}
@@ -97,6 +117,19 @@ func TestManagedCreate(t *testing.T) {
 					t.Fatal("changed domain task")
 				}
 				first = task
+			}
+			p := channel.Principal{Scope: sc, Media: media}
+			if _, err = wrong(ctx, p, first); err == nil {
+				t.Fatal("execution credential read task")
+			}
+			task, err := lookup(ctx, p, first)
+			check(t, err)
+			if task.Intent.Task != first || task.Intent.Key != "my-task" {
+				t.Fatal("wrong task")
+			}
+			p.Scope.User = "other"
+			if _, err = lookup(ctx, p, first); err == nil {
+				t.Fatal("other owner read task")
 			}
 			pending, err := db.Pending(ctx, sc)
 			check(t, err)

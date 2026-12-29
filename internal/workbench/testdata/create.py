@@ -14,11 +14,35 @@ from stored import stores
 from muse_managed import ManagedTextHost
 
 media, work, mode = sys.argv[1:]
-cfg = json.load(sys.stdin)
+cfg = json.loads(sys.stdin.readline())
 store, journal, scope = stores(media, Path(work))
 if mode == "lookup":
-    row = journal.load(store, media=media, scope=scope, **cfg)
-    print(json.dumps(row.binding()))
+    import socket
+    import uvicorn
+    from muse_lookup import TextIntentReader
+
+    def allowed(sc, domain, account, task):
+        return (sc, domain, account) == (scope, media, cfg["account"])
+
+    reader = TextIntentReader(journal, store, scope=scope, media=media, authorized=allowed, **cfg)
+
+    async def listen():
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            server = uvicorn.Server(uvicorn.Config(reader, access_log=False, lifespan="off",
+                                                    log_level="error", proxy_headers=False))
+            running = asyncio.create_task(server.serve(sockets=[sock]))
+            while not server.started:
+                if running.done():
+                    await running
+                    raise RuntimeError("lookup unavailable")
+                await asyncio.sleep(0.01)
+            print("http://127.0.0.1:" + str(sock.getsockname()[1]), flush=True)
+            await asyncio.to_thread(sys.stdin.readline)
+            server.should_exit = True
+            await running
+
+    asyncio.run(listen())
     sys.exit()
 
 if media == "image":
