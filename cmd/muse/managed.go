@@ -173,16 +173,16 @@ func managedRoutes(db *core.Store, sc core.Scope) (http.Handler, http.Handler, f
 	}
 	cfg.Frame = channel.TextReaderBinding{Origin: os.Getenv("MUSE_IMAGE_FRAME_ORIGIN"), Token: os.Getenv("MUSE_IMAGE_FRAME_TOKEN")}
 	projects := channel.TextReaderBinding{Origin: os.Getenv("MUSE_IMAGE_ORIGINAL_ORIGIN"), Token: os.Getenv("MUSE_IMAGE_ORIGINAL_TOKEN")}
-	switch os.Getenv("MUSE_SUBMISSION") {
+	switch mode := os.Getenv("MUSE_SUBMISSION"); mode {
 	case "":
 		if projects != (channel.TextReaderBinding{}) {
 			return nil, nil, nil, core.ErrInvalid
 		}
-	case "managed":
+	case "managed", "managed-image", "managed-video", "managed-both":
 		if os.Getenv("MUSE_ORDER_TLS_PORT") == "" || os.Getenv("MUSE_DESKTOP") != "enabled" || len(cfg.Readers) == 0 {
 			return nil, nil, nil, core.ErrInvalid
 		}
-		return workbench.ManagedBrowserQueue(db, sc, c, imageBudget, videoBudget, cfg, projects)
+		return workbench.ManagedBrowserQueue(db, sc, c, imageBudget, videoBudget, cfg, projects, mode)
 	default:
 		return nil, nil, nil, core.ErrInvalid
 	}

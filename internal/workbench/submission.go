@@ -100,16 +100,51 @@ type SubmissionConfig struct {
 	Registration     func(channel.Principal) channel.DesktopRegistration
 	Allowed          func(channel.Principal, string, string) bool
 	controllerPolicy bool
+	creation         map[core.Media]bool
 }
 
 // ManagedBrowserQueue uses live registration and the installed controller's
 // response adapter. Neither an environment switch nor a status poll binds an owner.
-func ManagedBrowserQueue(db *core.Store, sc core.Scope, c Credentials, ib, vb string, recovery RecoveryConfig, projects channel.TextReaderBinding) (http.Handler, http.Handler, func(context.Context) error, error) {
+func ManagedBrowserQueue(db *core.Store, sc core.Scope, c Credentials, ib, vb string, recovery RecoveryConfig, projects channel.TextReaderBinding, mode string) (http.Handler, http.Handler, func(context.Context) error, error) {
 	if recovery.Discovery == nil {
 		return nil, nil, nil, core.ErrInvalid
 	}
 	cfg := SubmissionConfig{RecoveryConfig: recovery, Projects: projects, controllerPolicy: true}
+	if err := cfg.selectCreation(mode, ib, vb); err != nil {
+		return nil, nil, nil, err
+	}
 	return managedSubmission(db, sc, c, ib, vb, cfg, desktopSocket())
+}
+
+// An installation may keep reading both domains while accepting new work in only one.
+func (cfg *SubmissionConfig) selectCreation(mode, ib, vb string) error {
+	selected := map[core.Media]bool{}
+	switch mode {
+	case "managed": // Existing installations still rely on the live adapter policy.
+		cfg.creation = nil
+		return nil
+	case "managed-image":
+		selected[core.Image] = true
+	case "managed-video":
+		selected[core.Video] = true
+	case "managed-both":
+		selected[core.Image], selected[core.Video] = true, true
+	default:
+		return core.ErrInvalid
+	}
+	for media := range selected {
+		reader, collector := cfg.Readers[media], cfg.Collectors[media]
+		if reader.Token == "" || reader.Origin == "" || collector.Token == "" || reader.Origin != collector.Origin ||
+			(media == core.Image && ib == "") || (media == core.Video && vb == "") {
+			return core.ErrInvalid
+		}
+	}
+	cfg.creation = selected
+	return nil
+}
+
+func (cfg SubmissionConfig) allowsCreation(media core.Media) bool {
+	return (media == core.Image || media == core.Video) && (cfg.creation == nil || cfg.creation[media])
 }
 
 // ManagedWithSubmission returns a private single-step worker, not an HTTP
@@ -201,7 +236,7 @@ func managedSubmission(db *core.Store, sc core.Scope, c Credentials, ib, vb stri
 	d.attach = func(ctx context.Context, s *recoverySession, proof string) error {
 		h := host
 		h.Allowed = func(p channel.Principal, model, op string) bool {
-			if d.session.Load() != s {
+			if d.session.Load() != s || !cfg.allowsCreation(p.Media) {
 				return false
 			}
 			if !cfg.controllerPolicy {
@@ -219,6 +254,9 @@ func managedSubmission(db *core.Store, sc core.Scope, c Credentials, ib, vb stri
 			return status == http.StatusOK && d.session.Load() == s
 		}
 		h.Open = func(ctx context.Context, r core.Request) (io.ReadWriteCloser, []byte, []core.ReferenceData, error) {
+			if !cfg.allowsCreation(r.Media) {
+				return nil, nil, nil, core.ErrAccess
+			}
 			operation := ""
 			if cfg.controllerPolicy {
 				operation = string(r.Media) + "." + r.Operation

@@ -80,6 +80,30 @@ func TestRecoveryConfiguration(t *testing.T) {
 	if status() != 409 {
 		t.Fatal("discovery must preserve recovery gate")
 	}
+	for _, mode := range []string{"managed-image", "managed-video", "managed-both"} {
+		t.Setenv("MUSE_SUBMISSION", mode)
+		t.Setenv("MUSE_ORDER_TLS_PORT", "8443")
+		t.Setenv("MUSE_IMAGE_COLLECT_ORIGIN", "")
+		t.Setenv("MUSE_IMAGE_COLLECT_TOKEN", "")
+		t.Setenv("MUSE_VIDEO_COLLECT_ORIGIN", "")
+		t.Setenv("MUSE_VIDEO_COLLECT_TOKEN", "")
+		if _, _, _, e := managedRoutes(db, sc); e == nil {
+			t.Fatal("missing collector", mode)
+		}
+		if mode != "managed-video" {
+			t.Setenv("MUSE_IMAGE_COLLECT_ORIGIN", "https://image")
+			t.Setenv("MUSE_IMAGE_COLLECT_TOKEN", key())
+		}
+		if mode != "managed-image" {
+			t.Setenv("MUSE_VIDEO_COLLECT_ORIGIN", "https://video")
+			t.Setenv("MUSE_VIDEO_COLLECT_TOKEN", key())
+		}
+		if filepath.IsAbs("/run/muse/control.sock") {
+			if _, _, step, e := managedRoutes(db, sc); e != nil || step == nil || step(t.Context()) != core.ErrAccess {
+				t.Fatal("expected inactive scoped queue", mode, e)
+			}
+		}
+	}
 	t.Setenv("MUSE_SUBMISSION", "managed")
 	t.Setenv("MUSE_ORDER_TLS_PORT", "")
 	if _, _, _, e := managedRoutes(db, sc); e == nil {

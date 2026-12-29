@@ -193,3 +193,90 @@ func TestProjectImageSender(t *testing.T) {
 		t.Fatal("project header or inputs changed")
 	}
 }
+
+func TestCreationMediaSelection(t *testing.T) {
+	image := channel.TextReaderBinding{Origin: "https://image", Token: "i"}
+	video := channel.TextReaderBinding{Origin: "https://video", Token: "v"}
+	for _, tc := range []struct {
+		mode         string
+		image, video bool
+	}{
+		{"managed-image", true, false}, {"managed-video", false, true}, {"managed-both", true, true}, {"managed", true, true},
+	} {
+		cfg := SubmissionConfig{RecoveryConfig: RecoveryConfig{
+			Readers:    map[core.Media]channel.TextReaderBinding{core.Image: image, core.Video: video},
+			Collectors: map[core.Media]channel.TextReaderBinding{core.Image: {Origin: image.Origin, Token: "ic"}, core.Video: {Origin: video.Origin, Token: "vc"}},
+		}}
+		if cfg.selectCreation(tc.mode, "ib", "vb") != nil || cfg.allowsCreation(core.Image) != tc.image || cfg.allowsCreation(core.Video) != tc.video || cfg.allowsCreation("other") {
+			t.Fatal(tc.mode)
+		}
+		if tc.mode == "managed" {
+			continue
+		}
+		if cfg.selectCreation(tc.mode, "", "") == nil {
+			t.Fatal("missing budget")
+		}
+		if tc.video {
+			cfg.Collectors[core.Video] = channel.TextReaderBinding{Origin: image.Origin, Token: "vc"}
+		} else {
+			delete(cfg.Collectors, core.Image)
+		}
+		if cfg.selectCreation(tc.mode, "ib", "vb") == nil {
+			t.Fatal("missing or mismatched collector")
+		}
+	}
+}
+
+func TestCreationScopeBeforeDomainLookup(t *testing.T) {
+	ctx := t.Context()
+	db, err := core.Open(ctx, filepath.Join(t.TempDir(), "ledger"))
+	check(t, err)
+	defer db.Close()
+	sc := core.Scope{Org: "org", User: "owner", Project: "project"}
+	key := func(s string) string { return strings.Repeat(s, 32) }
+	c := Credentials{"station", key("a"), key("b"), key("c")}
+	proof := key("12")
+	raw, _ := json.Marshal([]string{"muse-orders-v1", sc.Org, sc.User, sc.Project, proof})
+	account := fmt.Sprintf("muse_%x", sha256.Sum256(raw))
+	socket, state, verify := testController(t, sc, c, proof)
+	var reads atomic.Int32
+	domain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reads.Add(1); w.WriteHeader(403) }))
+	defer domain.Close()
+	cfg := SubmissionConfig{controllerPolicy: true, RecoveryConfig: RecoveryConfig{Account: account,
+		Readers:    map[core.Media]channel.TextReaderBinding{core.Image: {Origin: domain.URL, Token: key("f")}, core.Video: {Origin: domain.URL, Token: key("g")}},
+		Collectors: map[core.Media]channel.TextReaderBinding{core.Image: {Origin: domain.URL, Token: key("h")}, core.Video: {Origin: domain.URL, Token: key("i")}}},
+		Registration: func(p channel.Principal) channel.DesktopRegistration {
+			domain := string(p.Media)
+			return channel.DesktopRegistration{Channel: "muse", LeaseValid: true, Capabilities: []channel.DesktopDeclaration{{ID: "test." + domain, Media: p.Media, Model: "muse-" + domain + "-2", Operation: domain + ".generate", State: "enabled"}}}
+		}}
+	for _, enabled := range []core.Media{core.Image, core.Video} {
+		check(t, cfg.selectCreation("managed-"+string(enabled), key("d"), key("e")))
+		ui, api, _, e := managedSubmission(db, sc, c, key("d"), key("e"), cfg, socket)
+		check(t, e)
+		verify(ui)
+		for media, token := range map[core.Media]string{core.Image: c.Image, core.Video: c.Video} {
+			check(t, db.SetGrant(ctx, sc.Org, account, media, true))
+			body, _ := json.Marshal(map[string]any{"schema_version": 1, "domain_task_id": "sample", "idempotency_key": "sample", "channel_account_id": account, "model_id": "muse-" + string(media) + "-2", "operation": "generate", "input_sha256": key("ab")})
+			for _, adapter := range []string{"idle", "adapter"} {
+				state.Store(adapter)
+				req := httptest.NewRequest("POST", "/v1/calls", strings.NewReader(string(body)))
+				for k, v := range map[string]string{"Authorization": "Bearer " + token, "X-Caller-Id": string(media) + "-mcp", "X-Organization-Id": sc.Org, "X-User-Id": sc.User, "X-Project-Id": sc.Project} {
+					req.Header.Set(k, v)
+				}
+				reads.Store(0)
+				rr := httptest.NewRecorder()
+				api.ServeHTTP(rr, req)
+				if media != enabled || adapter == "idle" {
+					if rr.Code != 503 || reads.Load() != 0 {
+						t.Fatal("unavailable domain reached lookup", enabled, media, adapter, rr.Code, reads.Load())
+					}
+				} else if reads.Load() != 1 || rr.Code < 400 {
+					t.Fatal("domain denial not enforced", rr.Code, reads.Load())
+				}
+				if _, err := db.ByKey(ctx, sc, "sample"); err != core.ErrMissing {
+					t.Fatal("unexpected order", err)
+				}
+			}
+		}
+	}
+}
