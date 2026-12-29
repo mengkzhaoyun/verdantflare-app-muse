@@ -197,7 +197,11 @@ def frame_selector(origin, token):
         url, headers = _binding(origin, token, "video", scope)
         fields = ["image-frame-v1", scope.organization_id, scope.user_id, scope.project_id,
                   "image", Orders._id(account), Orders._id(artifact_id)]
-        with httpx.Client(base_url=url, headers=headers, follow_redirects=False, trust_env=False,
+        ca = os.getenv("MUSE_DOMAIN_CA_FILE")
+        if ca and not Path(ca).is_absolute():
+            raise ValueError("invalid_domain_ca")
+        trust = ssl.create_default_context(cafile=ca) if ca else True
+        with httpx.Client(base_url=url, headers=headers, follow_redirects=False, trust_env=False, verify=trust,
                           timeout=10) as client:
             with client.stream("POST", ImageFrameReader.path, json=fields) as res:
                 if (res.status_code != 200 or res.headers.get("content-type") != "application/json"

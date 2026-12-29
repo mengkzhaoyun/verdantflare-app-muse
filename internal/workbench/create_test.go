@@ -385,7 +385,7 @@ func testManagedCreate(t *testing.T, target core.Media) {
 				check(t, e)
 				req.Header.Set("Authorization", "Bearer "+credential)
 				req.Header.Set("Content-Type", "application/json")
-				res, e := http.DefaultClient.Do(req)
+				res, e := testInputClient(t).Do(req)
 				check(t, e)
 				defer res.Body.Close()
 				data, e := io.ReadAll(res.Body)
@@ -538,6 +538,9 @@ func startDomainReader(t *testing.T, ctx context.Context, media core.Media, work
 		t.Fatal("lookup unavailable")
 	}
 	origin := lines.Text()
+	if os.Getenv("MUSE_TEST_DOMAIN_TLS") == "1" {
+		return proxyReader(t, media, mode, origin, closeReader)
+	}
 	return origin, closeReader
 }
 

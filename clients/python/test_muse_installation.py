@@ -11,6 +11,17 @@ from muse_task import TextScope
 
 
 class InstallationTest(unittest.TestCase):
+    def test_invalid_frame_domain_trust(self):
+        from muse_installation import frame_selector
+        select = frame_selector("https://image", "x"*32)
+        with TemporaryDirectory() as root, patch("muse_installation.httpx.Client") as client:
+            bad = Path(root) / "bad.pem"
+            bad.write_bytes(b"invalid")
+            for path in ("relative.pem", str(bad), str(bad)+".missing"):
+                with patch.dict(os.environ, MUSE_DOMAIN_CA_FILE=path), self.assertRaises((ValueError, OSError)):
+                    select(TextScope("org", "user", "proj"), "account", "artifact")
+            client.assert_not_called()
+
     def test_partial_or_shared_credentials_do_not_initialize_journal(self):
         with TemporaryDirectory() as root:
             path = Path(root) / "muse.db"

@@ -1,5 +1,7 @@
 """Private browser input reader. Only the installation supplies addresses and secrets."""
 from hashlib import sha256
+import os
+import ssl
 from types import SimpleNamespace
 from http.client import HTTPConnection, HTTPSConnection
 import json
@@ -47,6 +49,10 @@ def text_loader(*, organization, user, project, account, media, origin, token):
     endpoint = urlsplit(origin)
     port = endpoint.port
     connect = HTTPSConnection if endpoint.scheme == "https" else HTTPConnection
+    ca = os.getenv("MUSE_DOMAIN_CA_FILE")
+    if ca and not os.path.isabs(ca):
+        raise ValueError("invalid_domain_ca")
+    options = {"context": ssl.create_default_context(cafile=ca)} if ca and endpoint.scheme == "https" else {}
     scope = dict(organization_id=organization, user_id=user, project_id=project)
     bound = media, account
 
@@ -61,7 +67,7 @@ def text_loader(*, organization, user, project, account, media, origin, token):
                     raise ValueError
                 identity[0] = "frame-input-v1"
                 identity.append(frame_digest)
-            conn = connect(endpoint.hostname, port, timeout=5)
+            conn = connect(endpoint.hostname, port, timeout=5, **options)
             try:
                 conn.request("POST", "/internal/muse/text-input", json.dumps(identity).encode("ascii"),
                              {"Authorization": "Bearer " + token, "Content-Type": "application/json"})

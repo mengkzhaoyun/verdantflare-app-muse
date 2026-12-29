@@ -32,6 +32,12 @@ class InputTest(unittest.TestCase):
         self.result.read.return_value = json.dumps([fields, data]).encode()
         return self.load(media="image", account="account", task_id="task", key="key", digest=digest)
 
+    def test_invalid_domain_trust(self):
+        with patch.dict("os.environ", MUSE_DOMAIN_CA_FILE="relative.pem"):
+            with self.assertRaisesRegex(ValueError, "invalid_domain_ca"):
+                text_loader(**self.cfg)
+        self.connection.assert_not_called()
+
     def test_binding_and_no_redirect(self):
         row = self.fetch()
         self.assertEqual(row.arguments()["parameters"], self.params)

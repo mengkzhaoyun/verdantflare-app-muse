@@ -33,7 +33,10 @@ func NewCollectionNotice(sc core.Scope, station string, bindings map[core.Media]
 		fixed[media] = b
 		seen[b.Token] = true
 	}
-	client := privateClient()
+	client, err := domainClient()
+	if err != nil {
+		return nil, err
+	}
 	client.Timeout = 3 * time.Minute
 	return func(ctx context.Context, call core.Call, slot int, id string) error {
 		binding, ok := fixed[call.Media]

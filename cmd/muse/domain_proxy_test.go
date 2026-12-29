@@ -1,6 +1,7 @@
 package main
 
 import (
+	"github.com/verdantflarehub/verdantflare-app-muse/internal/domainproxy"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,7 +17,7 @@ func TestDomainProxyConfiguration(t *testing.T) {
 		old := cfg[key]
 		for _, bad := range []string{"", "0", "01", "65536", "http://example.invalid", "127.0.0.1:80", "-1"} {
 			cfg[key] = bad
-			if _, err := newDomainProxy(get); err == nil {
+			if _, err := domainproxy.New(get); err == nil {
 				t.Fatal("unsafe config", key)
 			}
 		}
@@ -24,17 +25,17 @@ func TestDomainProxyConfiguration(t *testing.T) {
 	}
 	for _, bad := range []string{"8443", "9001"} {
 		cfg["MUSE_PROXY_LOOKUP_PORT"] = bad
-		if _, err := newDomainProxy(get); err == nil {
+		if _, err := domainproxy.New(get); err == nil {
 			t.Fatal("reused port")
 		}
 	}
 	cfg["MUSE_PROXY_LOOKUP_PORT"] = "9002"
 	cfg["MUSE_PROXY_DOMAIN"] = "video"
-	if _, err := newDomainProxy(get); err != nil {
+	if _, err := domainproxy.New(get); err != nil {
 		t.Fatal(err)
 	}
 	cfg["MUSE_PROXY_FRAME_PORT"] = "9003"
-	if _, err := newDomainProxy(get); err == nil {
+	if _, err := domainproxy.New(get); err == nil {
 		t.Fatal("video exposed image frame")
 	}
 }
@@ -86,7 +87,7 @@ func TestDomainProxyTLS(t *testing.T) {
 		defer up.Close()
 		cfg["MUSE_PROXY_"+role+"_PORT"] = strings.TrimPrefix(up.URL, "http://127.0.0.1:")
 	}
-	p, err := newDomainProxy(func(k string) string { return cfg[k] })
+	p, err := domainproxy.New(func(k string) string { return cfg[k] })
 	if err != nil {
 		t.Fatal(err)
 	}

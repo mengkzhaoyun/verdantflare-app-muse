@@ -3,10 +3,14 @@ package channel
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -56,7 +60,10 @@ func newLookup(sc core.Scope, account string, bindings map[core.Media]TextReader
 	if len(fixed) == 0 {
 		return nil, core.ErrInvalid
 	}
-	client := privateClient()
+	client, err := domainClient()
+	if err != nil {
+		return nil, err
+	}
 	return func(ctx context.Context, p Principal, id string) (ProjectTask, error) {
 		var task ProjectTask
 		b, ok := fixed[p.Media]
@@ -111,6 +118,24 @@ func validReader(media core.Media, b TextReaderBinding) bool {
 	return true
 }
 
+// Domain roots must not extend trust for discovery or catalog publication.
+func domainClient() (*http.Client, error) {
+	client := privateClient()
+	path := os.Getenv("MUSE_DOMAIN_CA_FILE")
+	if path != "" {
+		if !filepath.IsAbs(path) {
+			return nil, core.ErrInvalid
+		}
+		data, err := os.ReadFile(path)
+		roots := x509.NewCertPool()
+		if err != nil || !roots.AppendCertsFromPEM(data) {
+			return nil, core.ErrInvalid
+		}
+		client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	}
+	return client, nil
+}
+
 func privateClient() *http.Client {
 	return &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableCompression: true, MaxResponseHeaderBytes: 8192, IdleConnTimeout: 30 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
@@ -146,7 +171,10 @@ func NewImageSourceLookup(sc core.Scope, account string, b TextReaderBinding) (f
 	if !validReader(core.Image, b) || !lookupID.MatchString(account) || !lookupID.MatchString(sc.Org) || !lookupID.MatchString(sc.User) || !lookupID.MatchString(sc.Project) {
 		return nil, core.ErrInvalid
 	}
-	client := privateClient()
+	client, err := domainClient()
+	if err != nil {
+		return nil, err
+	}
 	return func(ctx context.Context, scope core.Scope, bound string, frame RegisteredFrame) (core.ImageSource, error) {
 		if scope != sc || bound != account || !frameTask.MatchString(frame.ImageTask) || !frameVersion.MatchString(frame.Artifact) || !lookupDigest.MatchString(frame.SHA256) || frame.Slot < 0 {
 			return core.ImageSource{}, core.ErrAccess

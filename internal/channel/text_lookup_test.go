@@ -4,11 +4,29 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/verdantflarehub/verdantflare-app-muse/internal/core"
 )
+
+func TestInvalidDomainTrust(t *testing.T) {
+	bad := filepath.Join(t.TempDir(), "invalid.pem")
+	if err := os.WriteFile(bad, []byte("not a certificate"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"relative.pem", bad, bad + ".missing"} {
+		t.Setenv("MUSE_DOMAIN_CA_FILE", path)
+		if client, err := domainClient(); client != nil || err != core.ErrInvalid {
+			t.Fatal("accepted invalid internal trust")
+		}
+		if privateClient().Transport.(*http.Transport).TLSClientConfig != nil {
+			t.Fatal("discovery changed trust")
+		}
+	}
+}
 
 func TestTextLookupIsolation(t *testing.T) {
 	sc := core.Scope{Org: "org", User: "owner", Project: "project"}
