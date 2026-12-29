@@ -327,6 +327,9 @@ def video_detail(page, trace, text, *, current):
 
 _IMAGE_PUBLICATION = r"""pin => {
   if (location.origin!=='https://muse.ai') return null;
+  // One mounted message can have multiple render snapshots. Only the
+  // top-level refresh timestamp may differ, never nested file metadata.
+  const stable = ({updatedAt, ...record}) => JSON.stringify(record);
   const mounted = new Map();
   const elements = document.querySelectorAll('[data-message-id]');
   for (const row of elements) {
@@ -340,7 +343,7 @@ _IMAGE_PUBLICATION = r"""pin => {
         const msg = n.memoizedProps?.msg;
         if (!msg) continue;
         if (msg.id!==id || msg.messageId!==id) return null;
-        if (value && value!==msg && JSON.stringify(msg)!==JSON.stringify(value)) return null;
+        if (value && value!==msg && stable(msg)!==stable(value)) return null;
         value=msg;
       }
     }

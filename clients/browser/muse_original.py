@@ -42,16 +42,27 @@ def measure_original(content, mime, width, height):
     return info
 
 
+def viewer_target(page, media):
+    dialog = page.locator(':is([role=dialog],dialog[open]):visible')
+    if media == "image" and dialog.locator('[data-media-edit-backdrop]').count():
+        return dialog.locator('[role=group][data-media-edit-backdrop]:visible img:visible')
+    return dialog.locator('img:visible' if media == "image" else 'video:visible')
+
+
 # The blob URL never crosses the page boundary. Keep the same decoded element
 # and object URL for the entire read, including the final authorization check.
 _OPEN = """async (el, [tag, mime, max]) => {
   const src = el.currentSrc;
   const visible = n => n.checkVisibility({opacityProperty:true,visibilityProperty:true})
     && n.getBoundingClientRect().width && n.getBoundingClientRect().height;
+  const backdrop = tag === 'img' && el.closest('[role=group][data-media-edit-backdrop]');
   const stable = () => {
     const dialogs = [...document.querySelectorAll('[role=dialog],dialog[open]')].filter(visible);
     if (dialogs.length !== 1 || !dialogs[0].contains(el)) return false;
-    const items = [...dialogs[0].querySelectorAll(tag)].filter(visible);
+    const frames = tag === 'img' ? dialogs[0].querySelectorAll('[role=group][data-media-edit-backdrop]') : [];
+    if (backdrop ? frames.length!==1 || frames[0]!==backdrop || !visible(backdrop) ||
+        backdrop.getAttribute('role')!=='group' || !backdrop.contains(el) : frames.length) return false;
+    const items = [...(backdrop || dialogs[0]).querySelectorAll(tag)].filter(visible);
     return items.length === 1 && items[0] === el && el.isConnected && el.currentSrc === src &&
       !el.closest('[aria-busy=true]') && !el.error;
   };
@@ -108,7 +119,7 @@ def read_viewer(page, media, trace, *, current, identify, expected_digest=None):
                 raise ComposerStopped("original_access_changed")
 
         guard()
-        locator = page.locator(':is([role=dialog],dialog[open]):visible ' + tag + ':visible')
+        locator = viewer_target(page, media)
         if locator.count() != 1:
             raise ComposerStopped("ambiguous_original")
         element = locator.element_handle(timeout=2000)

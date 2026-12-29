@@ -260,6 +260,47 @@ class ViewerTests(unittest.TestCase):
         self.page.evaluate("publishedImage.path='/other/file.webp'")
         self.assertIsNone(lookup())
 
+    def test_publication_refresh_timestamp(self):
+        from muse_response import _IMAGE_PUBLICATION
+        self.page.evaluate("""() => {
+          const path='workspace/imagine_media/source.webp';
+          const rows=[
+            {id:'source',role:'assistant',rootMessageExecutionId:'execution',
+             images:[{path,filename:'source.webp',mimeType:'image/webp'}]},
+            {id:'output',role:'assistant',presentations:[{kind:'image',hostMessageId:'output',
+              presentationMessageId:'output',presentationId:'presentation',data:{images:[{
+                publicationId:'publication',path:'/private/imagine_media/source.webp',mime:'image/webp',
+                width:2048,height:1152,byteLen:961028,missing:false}]}}]},
+            {id:'video',role:'user',rootMessageExecutionId:'video-exec',content:'test',
+             replyToTarget:{type:'presentation',presentationEventId:'output'}}];
+          window.duplicates=rows.map(msg=>{
+            const row=document.body.appendChild(document.createElement('section'));
+            row.dataset.messageId=msg.messageId=msg.id;
+            const copy=structuredClone(msg);
+            msg.updatedAt=1;
+            copy.updatedAt=2;
+            for(const data of [msg,copy])
+              row.appendChild(document.createElement('span')).__reactFiberTest={memoizedProps:{msg:data}};
+            return copy;
+          });
+        }""")
+        pin = dict(execution="execution")
+        self.assertEqual(self.page.evaluate(_IMAGE_PUBLICATION, pin)["size"], 961028)
+        pin["video"] = dict(message="video", execution="video-exec")
+        self.assertEqual(self.page.evaluate(_IMAGE_PUBLICATION, pin)["width"], 2048)
+        for change in ("duplicates[0].rootMessageExecutionId='other'",
+                       "duplicates[0].images[0].path='other.webp'",
+                       "duplicates[1].presentations[0].data.images[0].updatedAt=3",
+                       "duplicates[1].presentations[0].data.images[0].publicationId='other'",
+                       "duplicates[2].content='changed'",
+                       "duplicates[2].replyToTarget.presentationEventId='other'"):
+            with self.subTest(change=change):
+                self.page.evaluate("window.backup=structuredClone(duplicates)")
+                self.page.evaluate(change)
+                self.assertIsNone(self.page.evaluate(_IMAGE_PUBLICATION, pin))
+                self.page.evaluate("duplicates.forEach((copy,i)=>Object.assign(copy,backup[i]))")
+                self.assertIsNotNone(self.page.evaluate(_IMAGE_PUBLICATION, pin))
+
     def queued_viewer(self, media):
         self.page.evaluate("""media => {
           const dialog = document.querySelector('div');
@@ -271,7 +312,18 @@ class ViewerTests(unittest.TestCase):
           const show = () => { dialog.hidden=false; dialog.setAttribute('role','dialog'); };
           const display = () => { window.opens.push(media); show(); el.hidden=false; };
           if (media==='image') {
-            const b = document.body.appendChild(document.createElement('button'));
+            const group = dialog.appendChild(document.createElement('div'));
+            group.setAttribute('role','group');
+            group.setAttribute('data-media-edit-backdrop','');
+            const layer = group.appendChild(document.createElement('div'));
+            layer.setAttribute('data-media-edit-backdrop','');
+            layer.appendChild(el);
+            const thumbnail = dialog.appendChild(el.cloneNode(true));
+            thumbnail.hidden=false;
+            thumbnail.width=60;
+            const row = document.querySelector('[data-message-id="output"]');
+            const b = document.createElement('button');
+            row.scrollIntoView=()=>setTimeout(()=>row.appendChild(b),60);
             b.type='button';
             b.setAttribute('aria-label','Open generated image');
             b.setAttribute('data-hatch-thread-media','');
@@ -429,6 +481,23 @@ class ViewerTests(unittest.TestCase):
         def read(current=lambda: True, digest=None):
             return read_viewer(self.page, "image", trace, current=current, identify=identify,
                                expected_digest=digest)
+        self.page.evaluate("""() => {
+          const dialog=document.querySelector('[role=dialog]');
+          const image=dialog.querySelector('img');
+          const frame=dialog.appendChild(document.createElement('div'));
+          frame.setAttribute('role','group');
+          frame.setAttribute('data-media-edit-backdrop','');
+          frame.appendChild(image);
+          dialog.appendChild(image.cloneNode(true));
+          dialog.appendChild(frame.cloneNode(true));
+        }""")
+        with self.assertRaisesRegex(ComposerStopped, "ambiguous_original"):
+            read()
+        self.page.evaluate("""() => {
+          const dialog=document.querySelector('[role=dialog]');
+          dialog.lastChild.remove();
+          dialog.lastChild.remove();
+        }""")
         with self.assertRaisesRegex(ComposerStopped, "original_mismatch"):
             read(digest="0"*64)
         checks = iter([True, True, False])

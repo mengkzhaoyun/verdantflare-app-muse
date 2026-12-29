@@ -92,6 +92,21 @@ def managed_session(owner, scope, *, media, check_account, claim, observe, pin):
 
 # Only in the dedicated background page. Click in the same DOM turn as
 # identity verification, never a generic button or a control inside a form.
+_IMAGE_ROW = r"""([id,scroll])=>{
+  if (location.origin!=='https://muse.ai' || !id ||
+      document.querySelector('[role=dialog],dialog[open],[role=alertdialog]')) return false;
+  const rows=[...document.querySelectorAll('[data-message-id]')].filter(el=>el.dataset.messageId===id);
+  if (rows.length!==1) return false;
+  if (scroll) {
+    rows[0].scrollIntoView({block:'center',behavior:'instant'});
+    return true;
+  }
+  return [...rows[0].querySelectorAll('button[type=button]')].some(el=>
+    el.offsetWidth && el.offsetHeight && el.closest('[data-hatch-thread-media]') &&
+    /^(打开生成的图片|Open generated image)/i.test(el.getAttribute('aria-label')||''));
+}"""
+
+
 _OPEN_ORIGINAL = r"""([kind,record])=>{
   if (location.origin!=='https://muse.ai') return false;
   const dialogs = document.querySelectorAll('[role=dialog],dialog[open],[role=alertdialog]');
@@ -110,6 +125,7 @@ _OPEN_ORIGINAL = r"""([kind,record])=>{
       a.details?.goal_actions?.[0]?.subject_id===record.delegate);
     const label=el.getAttribute('aria-label')||'';
     if (kind==='image') return /^(打开生成的图片|Open generated image)/i.test(label) &&
+      el.closest('[data-message-id]')?.dataset.messageId===record.message &&
       el.closest('[data-hatch-thread-media]') && chain.some(p=>{
         const f=p.mediaItem?.publication;
         return f?.publicationId===record.publication && f.sizeBytes===record.size &&
@@ -147,7 +163,7 @@ def _collect_original(owner, scope, media, trace, text, check_account, in_thread
                       source, sink, expected_digest):
     from time import monotonic
     from muse_composer import Trace
-    from muse_original import image_identifier, video_identifier, read_viewer, transfer_original
+    from muse_original import image_identifier, video_identifier, read_viewer, transfer_original, viewer_target
     from muse_response import mounted_activity
 
     if (not isinstance(trace, Trace) or not trace.matches(media) or not callable(in_thread)
@@ -208,13 +224,24 @@ def _collect_original(owner, scope, media, trace, text, check_account, in_thread
 
             identify = wait_for(locate_video)
         else:
+            # Muse defers the original button until its message is in view.
+            # Scrolling can remount the row. Re-resolve before the single click.
+            pinned = image_identifier(page, trace, text, current=current).detail
+            if not guard() or page.evaluate(_IMAGE_ROW, [pinned["message"], True]) is not True:
+                raise ComposerStopped("original_unavailable")
+            wait_for(lambda: page.evaluate(_IMAGE_ROW, [pinned["message"], False]))
             identify = image_identifier(page, trace, text, current=current)
+            if identify.detail != pinned:
+                raise ComposerStopped("original_receipt_mismatch")
         open_one(media, identify.detail)
-        selector = '[role=dialog] ' + ('img' if media == "image" else 'video')
-        target = page.locator(selector + ':visible')
-        wait_for(lambda: target.count() == 1 and target.evaluate(
-            "n=>n.tagName==='IMG'?n.complete && n.naturalWidth>0:n.readyState>=2", timeout=1500))
-        element = target.element_handle(timeout=1500)
+        def loaded():
+            target = viewer_target(page, media)
+            if target.count() == 1 and target.evaluate(
+                    "n=>n.tagName==='IMG'?n.complete && n.naturalWidth>0:n.readyState>=2", timeout=1500):
+                return target.element_handle(timeout=1500)
+            return None
+
+        element = wait_for(loaded)
         result = read_viewer(page, media, trace, current=guard, identify=identify,
                              expected_digest=expected_digest)
         transfer_original(result, observe=lambda: (proof, identify(element)), source=source, sink=sink)
