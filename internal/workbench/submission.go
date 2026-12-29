@@ -216,8 +216,8 @@ func managedSubmission(db *core.Store, sc core.Scope, c Credentials, ib, vb stri
 		}
 	}
 	d := &desktopRecovery{account: cfg.Account, lookup: history}
-	if projects != nil {
-		d.projectImage = lookup
+	if err = d.bindProjectHistory(sc, cfg.RecoveryConfig); err != nil {
+		return nil, nil, nil, err
 	}
 	if err = d.bindCollection(sc, c, cfg.RecoveryConfig, ib, vb); err != nil {
 		return nil, nil, nil, err

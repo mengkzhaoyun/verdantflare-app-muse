@@ -45,6 +45,18 @@ type desktopRecovery struct {
 	busy         sync.Mutex
 }
 
+// Old project orders need only the intent reader, never the import credential.
+func (d *desktopRecovery) bindProjectHistory(sc core.Scope, cfg RecoveryConfig) error {
+	if b, ok := cfg.Readers[core.Image]; ok {
+		read, err := channel.NewProjectImageLookup(sc, cfg.Account, b)
+		if err != nil {
+			return err
+		}
+		d.projectImage = read
+	}
+	return nil
+}
+
 // ManagedWithRecovery enables only the private Studio management operation.
 // There is no route on the MCP execution listener or the local workbench.
 func ManagedWithRecovery(db *core.Store, sc core.Scope, c Credentials, imageBudget, videoBudget string, cfg RecoveryConfig) (http.Handler, http.Handler, error) {
@@ -67,11 +79,8 @@ func managedRecovery(db *core.Store, sc core.Scope, c Credentials, imageBudget, 
 		return nil, nil, err
 	}
 	d := &desktopRecovery{account: cfg.Account, lookup: lookup}
-	if b, ok := cfg.Readers[core.Image]; ok {
-		d.projectImage, err = channel.NewProjectImageLookup(sc, cfg.Account, b)
-		if err != nil {
-			return nil, nil, err
-		}
+	if err = d.bindProjectHistory(sc, cfg); err != nil {
+		return nil, nil, err
 	}
 	if err = d.bindCollection(sc, c, cfg, imageBudget, videoBudget); err != nil {
 		return nil, nil, err

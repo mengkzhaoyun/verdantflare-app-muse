@@ -280,3 +280,30 @@ func TestCreationScopeBeforeDomainLookup(t *testing.T) {
 		}
 	}
 }
+
+func TestImageHistoryWithoutOriginalImport(t *testing.T) {
+	sc := core.Scope{Org: "org", User: "owner", Project: "project"}
+	var reads atomic.Int32
+	domain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/internal/muse/text-intent" {
+			t.Errorf("unexpected read %s", r.URL.Path)
+		}
+		reads.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer domain.Close()
+	cfg := RecoveryConfig{Account: "account", Readers: map[core.Media]channel.TextReaderBinding{core.Image: {Origin: domain.URL, Token: strings.Repeat("a", 32)}}}
+	var d desktopRecovery
+	check(t, d.bindProjectHistory(sc, cfg))
+	if d.projectImage == nil {
+		t.Fatal("lost project history")
+	}
+	p := channel.Principal{Media: core.Image, Scope: sc}
+	if _, err := d.projectImage(t.Context(), p, "sample"); err == nil || reads.Load() != 1 {
+		t.Fatal("expected one denied lookup", err, reads.Load())
+	}
+	p.Scope.Project = "other"
+	if _, err := d.projectImage(t.Context(), p, "sample"); err == nil || reads.Load() != 1 {
+		t.Fatal("cross-project lookup")
+	}
+}
