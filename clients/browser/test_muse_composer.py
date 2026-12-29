@@ -140,6 +140,35 @@ class BrowserSenderTests(unittest.TestCase):
                 self.assertEqual(self.page.evaluate("submissions"), 0)
                 self.assertEqual(self.pinned, [])
 
+    def test_change_during_receipt_snapshot(self):
+        from unittest.mock import patch
+        from muse_response import SubmissionReview
+        for change in ("field.value='changed'", "send.parentElement.append('支付积分')",
+                       "document.body.insertAdjacentHTML('beforeend','<div role=alert>credits</div>')",
+                       "send.replaceWith(send.cloneNode(true))",
+                       "document.querySelector('input').value=''"):
+            with self.subTest(change=change):
+                self.page.goto("https://muse.ai/")
+                self.claims = 0
+                files = self.preview_items() if "input" in change else ()
+                armed = []
+
+                @contextmanager
+                def subscribe():
+                    def result():
+                        return self.receipt
+                    result.arm = lambda: armed.append(True) is None
+                    yield result
+
+                review = SubmissionReview(lambda page: subscribe)
+                sender = self.sender(review.subscribe(self.page))
+                snapshot = "() => { " + change + "; return [] }"
+                with patch("muse_response._BEFORE_SEND", snapshot), self.assertRaises(ComposerStopped):
+                    sender.send_once("test", files, verify_files=verify_previews)
+                self.assertEqual(self.page.evaluate("submissions"), 0)
+                self.assertFalse(armed)
+                self.assertFalse(self.pinned)
+
     def test_single_image_message(self):
         sender = self.sender()
         self.assertEqual(sender.send_once("生成一张雪山风景图"), self.receipt)

@@ -205,7 +205,12 @@ class Composer:
             with self.observe() as receipt:
                 # Check the draft on both passes. The final permission check
                 # can involve network I/O while the page is still changing.
-                for _ in range(2):
+                snapshot = getattr(receipt, "snapshot", None)
+                for index in range(2):
+                    # Reading page history can yield to UI updates. Keep the
+                    # observer disarmed until the live draft is checked again.
+                    if index == 1 and snapshot is not None and snapshot() is not True:
+                        raise ComposerStopped("ambiguous_request")
                     self._guard(url)
                     if files:
                         if verify_files(box, attachments) is not True:

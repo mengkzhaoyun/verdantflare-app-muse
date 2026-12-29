@@ -518,16 +518,20 @@ class SubmissionReview:
                         raise AcceptanceUnknown("submission_unknown")
                     return trace
 
-                def arm():
+                def snapshot():
                     if self.before is not None or page.url != HOME:
                         return False
                     ids = page.evaluate(_BEFORE_SEND)
                     if not isinstance(ids, list) or page.url != HOME:
                         return False
                     self.before = frozenset(ids)
-                    return result.arm() is True
+                    return True
+
+                def arm():
+                    return self.before is not None and page.url == HOME and result.arm() is True
 
                 result.on_message = self.record_message
+                read.snapshot = snapshot
                 read.arm = arm
                 yield read
 
