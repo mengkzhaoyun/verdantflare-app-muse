@@ -13,8 +13,14 @@ cfg = json.loads(sys.stdin.readline())
 assert media in ("image", "video") and cfg["project_url"].startswith("http://127.0.0.1:")
 checkout = Path(os.environ["MUSE_DOMAIN_CHECKOUT"])
 service = checkout / ("verdantflare-app-" + media) / "services" / (media + "-mcp-server")
-sys.path[:0] = [str(service), str(Path(__file__).resolve().parents[3] / "clients/python")]
+client = Path(__file__).resolve().parents[3] / "clients/python"
+if os.getenv("MUSE_TEST_CLIENT_ROOT"):
+    client = Path(os.environ["MUSE_TEST_CLIENT_ROOT"]) / media
+sys.path[:0] = [str(service), str(client)]
+import muse_installation
 from muse_installation import image_reader, video_reader, text_host
+
+assert Path(muse_installation.__file__).resolve().parent == client.resolve()
 
 domain = media.upper()
 prefix = "MUSE_" + domain + "_"
