@@ -35,8 +35,12 @@ class Trace:
     message: str
     execution: str
     job: str
+    delegate: str | None = None
 
     def matches(self, media):
+        if self.delegate is not None and (media != "video" or not isinstance(self.delegate, str)
+                                          or not _CALL.fullmatch(self.delegate)):
+            return False
         pattern = _CALL if media == "image" else _UUID
         return media in ("image", "video") and all(
             isinstance(value, str) and re.fullmatch(regex, value) is not None

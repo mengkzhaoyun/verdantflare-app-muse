@@ -138,6 +138,47 @@ class ViewerTests(unittest.TestCase):
                                                 timeout=1), change == "valid")
                 self.assertEqual(self.page.evaluate("openCount"), int(change in ("report", "valid")))
 
+    def test_video_running_before_reply(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        from muse_response import SubmissionReview
+        trace = Trace("thread", "00000000-0000-4000-8000-000000000001",
+                      "00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000003")
+        pinned = replace(trace, delegate="call_"+"2"*32)
+        review = SubmissionReview(None)
+        review.before = frozenset([pinned.delegate])
+        self.assertFalse(review.fresh(pinned))
+        for change in ("goal", "delegate", "same"):
+            with self.subTest(change=change):
+                self.page.evaluate("document.body.replaceChildren()")
+                self.submitted_activity("video", trace)
+                self.page.evaluate("""change => {
+                  document.querySelectorAll('section')[1].remove();
+                  const a=document.querySelector('body > button').__reactFiberTest.memoizedProps.action;
+                  a.status='running'; a.details.finish_status=null;
+                  if(change==='goal') a.details.goal.id=a.message_id=a.message_id.slice(0,-1)+'7';
+                  if(change==='delegate'){
+                    const s=a.details.goal_actions[0];
+                    s.subject_id='call_'+'8'.repeat(32);
+                    s.id=s.id.slice(0,-37)+s.subject_id;
+                  }
+                }""", change)
+
+                def finish(_):
+                    self.assertEqual(self.page.evaluate("openCount"), 0)
+                    self.page.evaluate("document.body.replaceChildren()")
+                    self.submitted_activity("video", trace)
+
+                review.before = frozenset()
+                with patch.object(self.page, "wait_for_timeout", side_effect=finish) as wait:
+                    result = review.confirm(self.page, "video", pinned if change=="same" else trace,
+                                            self.prompt, lambda: True, timeout=2)
+                wait.assert_called_once()
+                self.assertEqual(result, change == "same")
+                self.assertEqual(self.page.evaluate("openCount"), int(change == "same"))
+        wrong = replace(pinned, delegate="call_"+"9"*32)
+        self.assertIsNone(video_detail(self.page, wrong, self.prompt, current=lambda _: True))
+
     def test_video_detail_consensus(self):
         trace = Trace("thread", "00000000-0000-4000-8000-000000000001",
                       "00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000003")

@@ -114,6 +114,44 @@ class StoredDispatchTests(unittest.TestCase):
                 serve_original(owner, io.BytesIO(line + b"\x01"), io.BytesIO())
             collect.assert_not_called()
 
+    def test_video_delegate_restart_and_collection(self):
+        from dataclasses import replace
+        from muse_dispatch import serve_original
+        task = source("video", duration_seconds=5)
+        binding, message, proof = task.binding(), render_message(task), "a"*64
+        scope = _scope_id(binding["scope"])
+        job = "00000000-0000-4000-8000-000000000003"
+        trace = Trace("thread", "00000000-0000-4000-8000-000000000001",
+                      "00000000-0000-4000-8000-000000000002", job, "call_"+"2"*32)
+        self.assertFalse(replace(trace, job=trace.delegate).matches("image"))
+        self.assertFalse(replace(trace, job=trace.delegate).matches("video"))
+        self.assertFalse(replace(trace, delegate=job).matches("video"))
+        with TemporaryDirectory() as root, patch("muse_worker.collect_original") as collect:
+            owner = SimpleNamespace(scope=scope, root=Path(root))
+            (owner.root / scope).mkdir()
+            _save_receipt(owner, "video", binding, message, proof, trace)
+            path, = (owner.root / scope).iterdir()
+            saved = path.read_bytes()
+            owner = SimpleNamespace(scope=scope, root=Path(root))
+            self.assertEqual(stored_trace(owner, task, message, proof, expected_job=job), trace)
+            with self.assertRaises(ComposerStopped):
+                stored_trace(owner, task, message, proof, expected_job=trace.delegate)
+            for changed in (False, True):
+                if changed:
+                    path.write_bytes(saved.replace(trace.delegate.encode(), b"call_"+b"3"*32))
+                    with self.assertRaises(ComposerStopped):
+                        stored_trace(owner, task, message, proof)
+                line = json.dumps(["collect-v1", scope, "video", "key", job]).encode()
+                sink = io.BytesIO()
+                serve_original(owner, io.BytesIO(line + bytes([10, 1, 1])), sink)
+                args = collect.call_args.kwargs
+                self.assertTrue(args["check_account"](proof))
+                page = Mock()
+                page.evaluate.return_value = message
+                self.assertEqual(args["text"](page, proof, lambda: True), None if changed else message)
+                for event in sink.getvalue().splitlines():
+                    self.assertEqual(json.loads(event)[3:], [trace.thread, trace.message, trace.execution, job])
+
     def test_private_receipt_restart(self):
         task = source()
         message = render_message(task)

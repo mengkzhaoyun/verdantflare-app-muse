@@ -41,6 +41,8 @@ def _receipt_bytes(media, binding, message, proof, trace, *, legacy=False):
             or not isinstance(trace, Trace) or not trace.matches(media)):
         raise ComposerStopped("invalid_receipt")
     fields = [trace.thread, trace.message, trace.execution, trace.job]
+    if trace.delegate is not None:
+        fields.append(trace.delegate)
     material = json.dumps(["muse-browser-receipt-v1", media, binding, message, fields],
                           sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     tag = hmac.digest(bytes.fromhex(proof), material, "sha256").hex()
@@ -77,11 +79,14 @@ def stored_trace(owner, task, message, proof, *, expected_job=None):
             data = stream.read(2049)
         if len(data) > 2048:
             raise ValueError
-        thread, msg, execution, job, *tags = json.loads(data)
-        trace = Trace(thread, msg, execution, job)
-        expected = _receipt_bytes(task.media, binding, message, proof, trace, legacy=len(tags) == 1)
+        record = json.loads(data)
+        if (not isinstance(record, list) or len(record) not in (5, 6, 7)
+                or not all(isinstance(item, str) for item in record)):
+            raise ValueError
+        trace = Trace(*record[:5 if len(record) == 7 else 4])
+        expected = _receipt_bytes(task.media, binding, message, proof, trace, legacy=len(record) == 5)
         if (not hmac.compare_digest(data, expected)
-                or (expected_job is not None and job != expected_job)):
+                or (expected_job is not None and trace.job != expected_job)):
             raise ValueError
         return trace
     except Exception:
@@ -377,15 +382,15 @@ def serve_original(owner, source, sink):
     if len(data) > 2048:
         raise ComposerStopped("invalid_original")
     record = json.loads(data)
-    if (not isinstance(record, list) or len(record) != 6
+    if (not isinstance(record, list) or len(record) not in (6, 7)
             or not all(isinstance(item, str) for item in record)
-            or not all(re.fullmatch("[0-9a-f]{64}", item) for item in record[4:])):
+            or not all(re.fullmatch("[0-9a-f]{64}", item) for item in record[-2:])):
         raise ComposerStopped("invalid_original")
-    thread, msg, execution, saved, _, tag = record
-    trace = Trace(thread, msg, execution, saved)
-    if not trace.matches(media) or job != saved:
+    fields = record[:-2]
+    tag = record[-1]
+    trace = Trace(*fields)
+    if not trace.matches(media) or job != trace.job:
         raise ComposerStopped("original_receipt_mismatch")
-    fields = [thread, msg, execution, saved]
     accepted = None
 
     def unchanged():
@@ -395,7 +400,7 @@ def serve_original(owner, source, sink):
             return stream.read(2049) == data
 
     def approve(phase, proof):
-        event = [phase, media, proof, *fields]
+        event = [phase, media, proof, *fields[:4]]
         sink.write(json.dumps(event, separators=(",", ":")).encode("ascii") + b"\n")
         sink.flush()
         return source.read(1) == b"\x01"
@@ -428,7 +433,7 @@ def serve_original(owner, source, sink):
             }
           }
           return texts.size===1?[...texts][0]:null;
-        }""", [msg, execution])
+        }""", [trace.message, trace.execution])
 
     def verified_text(page, proof, active):
         if not active():
@@ -439,7 +444,7 @@ def serve_original(owner, source, sink):
         return None
 
     def in_thread(page, expected):
-        return (expected == thread and accepted is not None
+        return (expected == trace.thread and accepted is not None
                 and verified_text(page, accepted, lambda: True) is not None)
 
     collect_original(owner, scope, media=media, trace=trace, text=verified_text, check_account=check,

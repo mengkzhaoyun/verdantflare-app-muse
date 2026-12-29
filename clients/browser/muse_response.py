@@ -240,6 +240,8 @@ def mounted_activity(page, media, trace, text, *, current, require_reply=False):
         pin = dict(media=media, text=text, message=trace.message, execution=trace.execution)
         pin.update(job=trace.job, requireReply=require_reply)
         link = page.evaluate(_MOUNTED_ACTIVITY, pin)
+        if trace.delegate is not None and (not link or link.get("delegate") != trace.delegate):
+            return None
         if not link or current(trace.thread) is not True or page.url != url:
             return None
         return link
@@ -498,7 +500,7 @@ class SubmissionReview:
         return (self.before is not None and isinstance(trace, Trace)
                 and (trace.matches("image") or trace.matches("video"))
                 and len({trace.message, trace.execution, trace.job}) == 3
-                and self.before.isdisjoint((trace.message, trace.execution, trace.job)))
+                and self.before.isdisjoint((trace.message, trace.execution, trace.job, trace.delegate)))
 
     def confirm(self, page, media, trace, text, active, *, timeout=90):
         from time import monotonic
@@ -515,15 +517,15 @@ class SubmissionReview:
             return (thread == trace.thread and monotonic() < deadline and page.url == url
                     and not page.is_closed() and url.startswith(HOME))
 
-        def read():
-            return mounted_activity(page, media, trace, text, current=current, require_reply=True)
+        def read(*, require_reply=True):
+            return mounted_activity(page, media, trace, text, current=current, require_reply=require_reply)
 
         first = None
         opened = False
         while current(trace.thread) and active() is True:
             if not opened and page.locator('[role=dialog],dialog[open],[role=alertdialog]').count():
                 return False
-            link = read()
+            link = read(require_reply=False)
             if link:
                 identity = (link["goal"], link["call" if media == "image" else "delegate"])
                 if before.intersection(identity) or (first is not None and first != identity):
@@ -531,7 +533,7 @@ class SubmissionReview:
                 first = identity
                 if media == "image":
                     return active() is True and read() == link
-                if link["status"] == "success":
+                if link["status"] == "success" and read() == link and active() is True:
                     if not opened:
                         if page.evaluate(_OPEN_ORIGINAL, ["detail", link]) is not True:
                             return False

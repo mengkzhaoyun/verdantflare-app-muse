@@ -38,7 +38,7 @@ def run(pw, root, media):
     payload = {"message": "test prompt", "media": media}
     job = "call_" + "1"*32 if media == "image" else "00000000-0000-4000-8000-000000000003"
     trace = Trace("thread", "00000000-0000-4000-8000-000000000001",
-                  "00000000-0000-4000-8000-000000000002", job)
+                  "00000000-0000-4000-8000-000000000002", job, "call_"+"2"*32 if media == "video" else None)
     requests = []
 
     def offline(route):
