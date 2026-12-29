@@ -51,4 +51,14 @@ def prepare(media, root, account):
 
 if __name__ == "__main__":
     media, root = sys.argv[1], Path(sys.argv[2])
-    print(json.dumps(prepare(media, root, input())))
+    if len(sys.argv) == 3:
+        print(json.dumps(prepare(media, root, input())))
+    else:
+        from muse_managed import dispatch_managed
+        store, journal, scope = stores(media, root)
+        cfg = json.load(sys.stdin)
+        assert cfg["origin"].startswith("http://127.0.0.1:")
+        def allowed(sc, domain, account, task):
+            return (sc, domain, account, task) == (scope, media, cfg["account"], cfg["task"])
+        result = dispatch_managed(journal, store, media=media, scope=scope, authorize=allowed, **cfg)
+        assert result["state"] == "queued"

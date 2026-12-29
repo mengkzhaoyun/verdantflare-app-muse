@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -226,6 +228,28 @@ func TestManagedDesktopQueue(t *testing.T) {
 			check(t, e)
 			if len(pending) != 0 {
 				t.Fatal("stale admission created an order")
+			}
+			if mode == "stored" {
+				var posts atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodPost {
+						posts.Add(1)
+					}
+					api.ServeHTTP(w, r)
+				}))
+				input, e := json.Marshal(map[string]string{"origin": server.URL, "token": token, "account": account, "task": task.Intent.Task})
+				check(t, e)
+				defer server.Close()
+				for range 2 {
+					cmd := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "../core/testdata/stored.py", string(media), work, "dispatch")
+					cmd.Stdin = bytes.NewReader(input)
+					cmd.Stderr = os.Stderr
+					check(t, cmd.Run())
+				}
+				server.Close()
+				if posts.Load() != 1 {
+					t.Fatal("managed host must submit once across restarts")
+				}
 			}
 			queued := request("POST", "/v1/calls", token, body, 200)
 			if !strings.Contains(queued, `"state":"queued"`) || queued != request("POST", "/v1/calls", token, body, 200) {

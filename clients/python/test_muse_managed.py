@@ -1,11 +1,27 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from muse_managed import managed_reader
+from muse_managed import dispatch_managed, managed_reader
 from muse_project import ProjectScope
 
 
 class ManagedTest(unittest.TestCase):
+    def test_submission_checks_host_before_read_and_again_before_post(self):
+        cfg = dict(origin="https://muse.internal", media="image", token="x" * 32,
+                   scope=ProjectScope("org", "owner", "project", "rev"), task="task", account="account")
+        journal, store = Mock(), Mock()
+        with patch("muse_managed.httpx.Client") as client:
+            for denied in (False, None, 1):
+                with self.assertRaisesRegex(ValueError, "project_access_denied"):
+                    dispatch_managed(journal, store, authorize=Mock(return_value=denied), **cfg)
+            journal.dispatch.assert_not_called()
+            client.assert_not_called()
+            journal.dispatch.side_effect = lambda _, orders, submit, **kw: submit(orders)
+            with self.assertRaisesRegex(ValueError, "project_access_denied"):
+                dispatch_managed(journal, store, authorize=Mock(side_effect=[True, False]), **cfg)
+            journal.load.assert_not_called()
+            client.return_value.__enter__.return_value.post.assert_not_called()
+
     def test_invalid_binding_before_transport(self):
         base = dict(origin="https://muse.internal", media="image", token="x" * 32,
                     scope=ProjectScope("org", "owner", "project", "rev"))
