@@ -157,6 +157,12 @@ func checkRecoveryRoute(t *testing.T, db *core.Store, sc core.Scope, c Credentia
 	if queries != 0 {
 		t.Fatal("unexpected lookup")
 	}
+	if profile != "" {
+		if post("revoked") != 409 || queries != 1 || reads.Load() != 0 {
+			t.Fatal("started browser despite project denial")
+		}
+		queries = 0
+	}
 	if status := post("manual"); status != 204 || queries != 1 {
 		t.Fatalf("recovery status %d, lookups %d", status, queries)
 	}

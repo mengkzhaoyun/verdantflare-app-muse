@@ -41,7 +41,7 @@ func TestManagedDesktopQueue(t *testing.T) {
 }
 
 func TestManagedDesktopQueueRecovery(t *testing.T) {
-	if os.Getenv("MUSE_BROWSER_TEST") != "1" || os.Getenv("MUSE_LOCAL_FIXTURES") == "" || os.Getenv("MUSE_DOMAIN_CHECKOUT") == "" {
+	if os.Getenv("MUSE_BROWSER_TEST") != "1" || os.Getenv("MUSE_LOCAL_FIXTURES") == "" || os.Getenv("MUSE_TEST_DEPS") == "" || os.Getenv("MUSE_DOMAIN_CHECKOUT") == "" {
 		t.Skip("requires offline browser, local originals and both task stores")
 	}
 	testManagedDesktopQueue(t, true)
@@ -348,6 +348,31 @@ func testManagedDesktopQueue(t *testing.T, recoverMissing bool) {
 					profile := ""
 					if recoverMissing {
 						profile = filepath.Join(work, "desktop")
+						projectToken, readToken := key(), key()
+						var checks atomic.Int32
+						project := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							var body map[string]any
+							if r.Method != "POST" || r.URL.RequestURI() != "/internal/v1/project/open" || r.Header.Get("Authorization") != "Bearer "+projectToken || r.Header.Get("X-Organization-Id") != sc.Org || r.Header.Get("X-User-Id") != sc.User || json.NewDecoder(r.Body).Decode(&body) != nil || body["project_id"] != sc.Project || body["require_write"] != true {
+								w.WriteHeader(403)
+								return
+							}
+							w.Header().Set("Content-Type", "application/json")
+							if checks.Add(1) == 2 {
+								w.WriteHeader(403)
+								return
+							}
+							io.WriteString(w, "{}")
+						}))
+						defer project.Close()
+						origin, stopReader := startDomainReader(t, ctx, media, work, account, readToken, project.URL, projectToken)
+						defer stopReader()
+						host.Lookup, e = channel.NewTextLookup(sc, account, map[core.Media]channel.TextReaderBinding{media: {Origin: origin, Token: readToken}})
+						check(t, e)
+						defer func() {
+							if checks.Load() < 6 {
+								t.Error("missing project rechecks", checks.Load())
+							}
+						}()
 					} else {
 						check(t, q.CollectStream(ctx, media, task.Intent.Task, call.Key, open))
 						check(t, process.Wait())

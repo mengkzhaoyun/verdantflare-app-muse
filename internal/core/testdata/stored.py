@@ -17,7 +17,7 @@ def stores(media, root):
     sys.path.insert(0, str(service))
     if media == "image":
         from src.tasks import TaskStore
-        store = TaskStore(root / "image.db")
+        store = TaskStore(root / "tasks.db")
     else:
         from app.tasks import TaskStore
         store = TaskStore(root)

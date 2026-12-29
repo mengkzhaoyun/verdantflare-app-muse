@@ -82,25 +82,8 @@ func TestManagedCreate(t *testing.T) {
 				return json.Unmarshal(data, out)
 			}
 			readToken := key()
-			reader := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "testdata/create.py", string(media), work, "lookup")
-			reader.Stderr = os.Stderr
-			in, err := reader.StdinPipe()
-			check(t, err)
-			out, err := reader.StdoutPipe()
-			check(t, err)
-			check(t, reader.Start())
-			defer func() {
-				in.Close()
-				if e := reader.Wait(); e != nil {
-					t.Error("reader failed", e)
-				}
-			}()
-			check(t, json.NewEncoder(in).Encode(map[string]string{"account": account, "token": readToken, "project_url": project.URL, "project_token": projectToken}))
-			lines := bufio.NewScanner(out)
-			if !lines.Scan() {
-				t.Fatal("lookup unavailable")
-			}
-			origin := lines.Text()
+			origin, stopReader := startDomainReader(t, ctx, media, work, account, readToken, project.URL, projectToken)
+			defer stopReader()
 			bindings := map[core.Media]channel.TextReaderBinding{media: {Origin: origin, Token: readToken}}
 			lookup, err := channel.NewTextLookup(sc, account, bindings)
 			check(t, err)
@@ -167,4 +150,29 @@ func TestManagedCreate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func startDomainReader(t *testing.T, ctx context.Context, media core.Media, work, account, readToken, projectURL, projectToken string) (string, func()) {
+	t.Helper()
+	reader := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "testdata/create.py", string(media), work, "lookup")
+	reader.Stderr = os.Stderr
+	in, err := reader.StdinPipe()
+	check(t, err)
+	out, err := reader.StdoutPipe()
+	check(t, err)
+	check(t, reader.Start())
+	closeReader := func() {
+		in.Close()
+		if e := reader.Wait(); e != nil {
+			t.Error("reader failed", e)
+		}
+	}
+	check(t, json.NewEncoder(in).Encode(map[string]string{"account": account, "token": readToken, "project_url": projectURL, "project_token": projectToken}))
+	lines := bufio.NewScanner(out)
+	if !lines.Scan() {
+		closeReader()
+		t.Fatal("lookup unavailable")
+	}
+	origin := lines.Text()
+	return origin, closeReader
 }
