@@ -3,6 +3,7 @@ from contextlib import ExitStack, contextmanager, suppress
 import hashlib
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -279,6 +280,38 @@ class Viewer:
         self.x = self.driver = self.browser = None
 
 
+class BindingWriteError(OSError):
+    """The controller cannot acknowledge a durable owner yet."""
+
+
+def _publish_binding(folder, binding, salt, fingerprint):
+    # Never replace an existing owner, even on a concurrent confirmation.
+    try:
+        temp = NamedTemporaryFile("w", dir=folder, prefix="binding-", delete=False)
+        try:
+            with temp as out:
+                json.dump(dict(salt=salt, fingerprint=fingerprint), out)
+                out.flush()
+                os.fsync(out.fileno())
+            os.link(temp.name, binding)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
+    except OSError:
+        raise BindingWriteError("binding_write_failed") from None
+
+
+def _sync_binding_directory(folder):
+    try:
+        if os.name == "posix":
+            directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    except OSError:
+        raise BindingWriteError("binding_write_failed") from None
+
+
 class Controller:
     def __init__(self, root, viewer, probe=reachable):
         self.root, self.viewer, self.probe = root, viewer, probe
@@ -287,6 +320,7 @@ class Controller:
         self.state, self.checked, self.last, self.online = "idle", 0, 0, False
         self.scope = None
         self.verification_id = ""
+        self.binding_unsynced = False
         self.salt = secrets.token_hex(32)
         self.gate = threading.Lock()
         self.worker_cancel = None
@@ -328,20 +362,14 @@ class Controller:
                 self.state, self.candidate, self.email = "mismatch", "", ""
                 return
         elif action == "confirm" and hmac.compare_digest(self.candidate, fp):
-            # Publish only a fully written fingerprint. A concurrent owner
-            # must never be replaced, even between the check and publication.
-            temp = NamedTemporaryFile("w", dir=folder, prefix="binding-", delete=False)
-            try:
-                with temp as out:
-                    json.dump(dict(salt=salt, fingerprint=fp), out)
-                    out.flush()
-                    os.fsync(out.fileno())
-                os.link(temp.name, binding)
-            finally:
-                Path(temp.name).unlink(missing_ok=True)
+            self.binding_unsynced = True
+            _publish_binding(folder, binding, salt, fp)
         else:
             self.candidate, self.state = fp, "confirm"
             return
+        if self.binding_unsynced:
+            _sync_binding_directory(folder)
+            self.binding_unsynced = False
         self.state, self.checked, self.candidate = "verified", int(time.time()), ""
         # This nonce links the idle display to the last successful ledger
         # acknowledgement. It is not account proof and cannot register an owner.
@@ -391,7 +419,16 @@ class Controller:
                 if not self.online:
                     self.close("offline")
                 else:
-                    self.proof = self.observe(action, folder)
+                    try:
+                        self.proof = self.observe(action, folder)
+                    except BindingWriteError:
+                        # The final link might already exist. A fresh check
+                        # must read it before any proof can reach the gateway.
+                        self.state, self.checked = "verify", 0
+                        self.proof = self.candidate = self.verification_id = self.email = ""
+                        self.last, self.revision = time.monotonic(), str(uuid4())
+                        logging.getLogger(__name__).warning("desktop %s binding_write_failed", action)
+                        return 503, {}
                     # Checking the account may take the remaining idle window.
                     # Count the completed user action, never a status poll, so
                     # the next expire() cannot discard a freshly shown candidate.

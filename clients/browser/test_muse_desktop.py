@@ -134,9 +134,9 @@ class DesktopTests(unittest.TestCase):
         self.call("open")
         self.call("check")
         with patch("muse_desktop.os.fsync", side_effect=OSError("storage unavailable")):
-            with self.assertRaises(OSError):
-                self.call("confirm")
-        self.ctrl.close("unavailable")
+            self.call("confirm", 503)
+        self.viewer.stop.assert_not_called()
+        self.call("close")
         self.assertFalse(list(self.root.rglob("binding*")))
         self.restart()
         self.call("open")
@@ -144,6 +144,47 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(self.call("confirm")["state"], "verified")
         binding, = self.root.rglob("binding*")
         self.assertEqual(binding.name, "binding.json")
+
+    def test_write_failure_keeps_takeover_but_requires_fresh_check(self):
+        initial = self.call("open")
+        pending = self.call("check")
+        with self.assertLogs("muse_desktop", level="WARNING") as events, patch(
+                "muse_desktop.os.link", side_effect=OSError("private account and path")):
+            self.assertEqual(self.call("confirm", 503), {})
+        self.assertEqual(events.output, ["WARNING:muse_desktop:desktop confirm binding_write_failed"])
+        status = self.call("status")
+        self.assertEqual(status["session_id"], initial["session_id"])
+        self.assertNotEqual(status["revision"], pending["revision"])
+        self.assertTrue(status["open"])
+        self.assertFalse(status["checked_at"] or status["email"])
+        self.assertNotIn("account_proof", status)
+        self.assertNotIn("verification_id", status)
+        self.assertFalse(list(self.root.rglob("binding*")))
+        self.call("confirm", 409, revision=pending["revision"])
+        self.call("confirm", 409)
+        self.assertEqual(self.call("check")["state"], "confirm")
+        self.assertEqual(self.call("confirm")["state"], "verified")
+        self.viewer.start.assert_called_once()
+        self.viewer.stop.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix", "directory fsync")
+    def test_directory_sync_failure_rechecks_published_binding(self):
+        self.call("open")
+        self.call("check")
+        with patch("muse_desktop.os.fsync", side_effect=[None, OSError("directory")]):
+            self.call("confirm", 503)
+        binding, = self.root.rglob("binding*")
+        before = binding.read_bytes()
+        self.assertNotIn("account_proof", self.call("status"))
+        self.viewer.address.return_value = "another@example.invalid"
+        self.assertEqual(self.call("check")["state"], "mismatch")
+        self.viewer.address.return_value = "sample@example.invalid"
+        with patch("muse_desktop.os.fsync", side_effect=OSError("still unavailable")):
+            self.call("check", 503)
+        self.assertNotIn("account_proof", self.call("status"))
+        self.assertEqual(self.call("check")["state"], "verified")
+        self.assertEqual(binding.read_bytes(), before)
+        self.viewer.stop.assert_not_called()
 
     def test_partial_write_does_not_block_next_confirmation(self):
         def interrupted_dump(value, stream):
@@ -153,9 +194,9 @@ class DesktopTests(unittest.TestCase):
         self.call("open")
         self.call("check")
         with patch("muse_desktop.json.dump", side_effect=interrupted_dump):
-            with self.assertRaises(OSError):
-                self.call("confirm")
-        self.ctrl.close("unavailable")
+            self.call("confirm", 503)
+        self.viewer.stop.assert_not_called()
+        self.call("close")
         self.assertFalse(list(self.root.rglob("binding*")))
         self.restart()
         self.call("open")
@@ -173,9 +214,10 @@ class DesktopTests(unittest.TestCase):
             link(source, destination)
 
         with patch("muse_desktop.os.link", side_effect=concurrent_write):
-            with self.assertRaises(FileExistsError):
-                self.call("confirm")
-        self.ctrl.close("unavailable")
+            self.call("confirm", 503)
+        self.assertEqual(self.call("check")["state"], "mismatch")
+        self.viewer.stop.assert_not_called()
+        self.call("close")
         binding, = self.root.rglob("binding*")
         self.assertEqual(binding.read_text(), original)
         self.restart()

@@ -27,7 +27,7 @@ import (
 const controllerFixture = `
 import json, sys
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 sys.path.insert(0, "../../clients/browser")
 from muse_desktop import Controller
 viewer = Mock()
@@ -37,6 +37,7 @@ def start():
     return Controller(Path(sys.argv[1]), viewer, lambda: True)
 controller = start()
 expire_once = sys.argv[2] == "expire"
+write_failure = sys.argv[2] == "write-failure"
 for line in sys.stdin:
     action, data = json.loads(line)
     if expire_once and action == "confirm":
@@ -45,7 +46,12 @@ for line in sys.stdin:
     if action == "restart":
         controller = start()
         action = "status"
-    code, result = controller.handle(action, data)
+    if write_failure and action == "confirm":
+        write_failure = False
+        with patch("muse_desktop.os.link", side_effect=OSError("unavailable")):
+            code, result = controller.handle(action, data)
+    else:
+        code, result = controller.handle(action, data)
     print(code, json.dumps(result), flush=True)
 `
 
@@ -121,7 +127,7 @@ func desktopFixture(t *testing.T, root, scenario string) (string, func()) {
 func TestDesktopConfirmationAcrossServices(t *testing.T) {
 	ctx := t.Context()
 	root := t.TempDir()
-	socket, restart := desktopFixture(t, root, "normal")
+	socket, restart := desktopFixture(t, root, "write-failure")
 	sc := core.Scope{Org: "org", User: "owner", Project: "project"}
 	ledger := filepath.Join(root, "orders.db")
 	db, err := core.Open(ctx, ledger)
@@ -163,6 +169,17 @@ func TestDesktopConfirmationAcrossServices(t *testing.T) {
 	call("open", "login")
 	call("check", "confirm")
 	call("", "confirm")
+	session, revision := state.Session, state.Revision
+	call("confirm", "unavailable")
+	call("", "verify")
+	if !state.Open || state.Session != session || state.Revision == revision || state.Checked != 0 || state.Email != "" {
+		t.Fatal("binding failure closed the desktop or reused the old confirmation")
+	}
+	if events.String() != "desktop check confirm\ndesktop confirm DESKTOP_UNAVAILABLE\n" {
+		t.Fatal("unexpected failure event")
+	}
+	events.Reset()
+	call("check", "confirm")
 	if err = db.Close(); err != nil {
 		t.Fatal(err)
 	}
