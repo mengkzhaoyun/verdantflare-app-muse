@@ -93,7 +93,8 @@ func managedRoutes(db *core.Store, sc core.Scope) (http.Handler, http.Handler, e
 	if os.Getenv("CHANNEL_DISCOVERY_ETCD_URL") != "" || os.Getenv("CHANNEL_DISCOVERY_SCOPE_ID") != "" {
 		cfg.Discovery = &channel.Discovery{Endpoint: os.Getenv("CHANNEL_DISCOVERY_ETCD_URL"), ScopeID: os.Getenv("CHANNEL_DISCOVERY_SCOPE_ID"), Username: os.Getenv("ETCD_USERNAME"), Password: os.Getenv("ETCD_PASSWORD")}
 	}
-	if len(cfg.Readers) == 0 && cfg.Discovery == nil {
+	cfg.Frame = channel.TextReaderBinding{Origin: os.Getenv("MUSE_IMAGE_FRAME_ORIGIN"), Token: os.Getenv("MUSE_IMAGE_FRAME_TOKEN")}
+	if len(cfg.Readers) == 0 && cfg.Discovery == nil && cfg.Frame == (channel.TextReaderBinding{}) {
 		return workbench.ManagedWithBudget(db, sc, c, imageBudget, videoBudget)
 	}
 	return workbench.ManagedWithRecovery(db, sc, c, imageBudget, videoBudget, cfg)

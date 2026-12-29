@@ -21,6 +21,7 @@ type originalTransfer struct {
 	stop  func() bool
 	once  sync.Once
 	check func(context.Context) error
+	final func(context.Context) error
 }
 
 func (t *originalTransfer) close() {
@@ -30,6 +31,10 @@ func (t *originalTransfer) close() {
 }
 
 func (s *Store) CollectDesktopStream(ctx context.Context, r Request, open OpenOriginal) error {
+	return s.collectDesktopStream(ctx, r, open, nil)
+}
+
+func (s *Store) collectDesktopStream(ctx context.Context, r Request, open OpenOriginal, final func(context.Context) error) error {
 	if open == nil {
 		return ErrInvalid
 	}
@@ -37,7 +42,7 @@ func (s *Store) CollectDesktopStream(ctx context.Context, r Request, open OpenOr
 	if err != nil {
 		return err
 	}
-	t := &originalTransfer{open: open, check: func(ctx context.Context) error { return s.CheckAccess(ctx, c.Binding(r.Scope)) }}
+	t := &originalTransfer{open: open, final: final, check: func(ctx context.Context) error { return s.CheckAccess(ctx, c.Binding(r.Scope)) }}
 	defer func() {
 		if t.stop != nil {
 			t.stop()
@@ -123,6 +128,11 @@ func (t *originalTransfer) ReadOriginal(ctx context.Context, job WebsiteJob, slo
 	}
 	if len(extra) != 0 {
 		return DesktopEvidence{}, 0, nil, ErrInvalid
+	}
+	if t.final != nil {
+		if err := t.final(ctx); err != nil {
+			return DesktopEvidence{}, 0, nil, err
+		}
 	}
 	return seen, 0, data, nil
 }

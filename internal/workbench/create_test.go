@@ -39,7 +39,7 @@ func testManagedCreate(t *testing.T, withFrame bool) {
 			continue
 		}
 		t.Run(string(media), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 240*time.Second)
 			defer cancel()
 			work := t.TempDir()
 			db, err := core.Open(ctx, filepath.Join(work, "calls.db"))
@@ -268,6 +268,10 @@ func testManagedCreate(t *testing.T, withFrame bool) {
 				if call.State != core.Running || call.Job == "" || step(ctx) != core.ErrBusy || posts.Load() != 1 {
 					t.Fatal("frame receipt or duplicate submission")
 				}
+				checkFrameRecovery(t, ctx, db, sc, c, cfg.RecoveryConfig, socket, verify, call, work, &projectCalls, &denyAt)
+				if posts.Load() != 1 {
+					t.Fatal("recovery resubmitted")
+				}
 				return
 			}
 			denyAt.Store(projectCalls.Load() + 2)
@@ -322,4 +326,77 @@ func startDomainReader(t *testing.T, ctx context.Context, media core.Media, work
 	}
 	origin := lines.Text()
 	return origin, closeReader
+}
+
+func checkFrameRecovery(t *testing.T, ctx context.Context, db *core.Store, sc core.Scope, c Credentials, cfg RecoveryConfig, socket string, verify func(http.Handler), call core.Call, work string, calls, deny *atomic.Int32) {
+	t.Helper()
+	ui, api, e := managedRecovery(db, sc, c, "", "", cfg, socket)
+	check(t, e)
+	post := func(h http.Handler, kind, id string) int {
+		body, _ := json.Marshal([]string{call.ID, "abcdefff-0000-4000-8000-000000000002"})
+		req := httptest.NewRequestWithContext(ctx, "POST", "/internal/muse/recover-"+kind, bytes.NewReader(body))
+		for k, v := range map[string]string{"X-Station-Id": c.Station, "X-User-Id": sc.User, "X-Organization-Id": sc.Org, "X-Project-Id": sc.Project, "X-Request-Id": id, "Authorization": "Bearer " + c.Management, "Content-Type": "application/json"} {
+			req.Header.Set(k, v)
+		}
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr.Code
+	}
+	if post(ui, "frame", "early") != 409 {
+		t.Fatal("unverified recovery")
+	}
+	verify(ui)
+	if post(api, "frame", "wrong-port") == 204 || post(ui, "text", "wrong-type") != 409 {
+		t.Fatal("recovery boundary")
+	}
+	deny.Store(calls.Load() + 1)
+	if post(ui, "frame", "revoked") != 409 || calls.Load() != deny.Load() {
+		t.Fatal("project revocation")
+	}
+	deny.Store(0)
+	ln, e := net.Listen("unix", filepath.Join(filepath.Dir(socket), "original.sock"))
+	check(t, e)
+	defer ln.Close()
+	for _, id := range []string{"withdraw", "read"} {
+		check(t, ln.(*net.UnixListener).SetDeadline(time.Now().Add(25*time.Second)))
+		done := make(chan int, 1)
+		go func() { done <- post(ui, "frame", id) }()
+		conn, e := ln.Accept()
+		check(t, e)
+		defer conn.Close()
+		check(t, conn.SetDeadline(time.Now().Add(time.Minute)))
+		process := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "../../clients/browser/test_muse_original.py", "recover", "video", filepath.Join(work, "desktop"))
+		process.Stdin, process.Stdout, process.Stderr = conn, conn, os.Stderr
+		process.WaitDelay = 3 * time.Second
+		before := calls.Load()
+		if id == "withdraw" {
+			deny.Store(before + 3)
+		}
+		e = process.Run()
+		conn.Close()
+		check(t, e)
+		code := <-done
+		if id == "withdraw" {
+			if code != 409 || calls.Load() != deny.Load() {
+				t.Fatal("final image authorization not enforced", code, calls.Load()-before)
+			}
+			if _, data, err := db.WorkOriginal(ctx, sc, call.ID, 0); err == nil || len(data) != 0 {
+				t.Fatal("revoked video delivered")
+			}
+			deny.Store(0)
+		} else if code != 204 || calls.Load()-before < 4 {
+			t.Fatal("frame recovery", code, calls.Load()-before)
+		}
+	}
+	check(t, ln.Close())
+	if post(ui, "frame", "read") != 409 || post(ui, "frame", "already-delivered") != 204 {
+		t.Fatal("duplicate recovery")
+	}
+	_, got, e := db.WorkOriginal(ctx, sc, call.ID, 0)
+	check(t, e)
+	want, e := os.ReadFile(filepath.Join(os.Getenv("MUSE_LOCAL_FIXTURES"), "V4-iceland-original.mp4"))
+	check(t, e)
+	if !bytes.Equal(got, want) {
+		t.Fatal("different video")
+	}
 }

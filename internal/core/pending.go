@@ -98,6 +98,14 @@ func (s *Store) RecoverRequest(ctx context.Context, r Request) (Request, error) 
 // TextRecoveryIntent resolves only an accepted text order with an independent
 // receipt. The management request never supplies task, account, media or key.
 func (s *Store) TextRecoveryIntent(ctx context.Context, sc Scope, id string) (Intent, error) {
+	return s.recoveryIntent(ctx, sc, id, false)
+}
+
+func (s *Store) FrameRecoveryIntent(ctx context.Context, sc Scope, id string) (Intent, error) {
+	return s.recoveryIntent(ctx, sc, id, true)
+}
+
+func (s *Store) recoveryIntent(ctx context.Context, sc Scope, id string, frame bool) (Intent, error) {
 	c, err := s.Get(ctx, sc, id)
 	if err != nil {
 		return Intent{}, err
@@ -108,11 +116,14 @@ func (s *Store) TextRecoveryIntent(ctx context.Context, sc Scope, id string) (In
 	if err = s.CheckAccess(ctx, c.Binding(sc)); err != nil {
 		return Intent{}, err
 	}
+	if frame && c.Media != Video {
+		return Intent{}, ErrMissing
+	}
 	var task string
 	err = s.db.QueryRowContext(ctx, `SELECT task FROM calls WHERE id=? AND org=? AND actor=? AND project=?
  AND EXISTS(SELECT 1 FROM website_receipts WHERE call_id=calls.id AND job_hash=?)
- AND NOT EXISTS(SELECT 1 FROM image_sources WHERE child=calls.id)
- AND NOT EXISTS(SELECT 1 FROM project_inputs WHERE child=calls.id)`, id, sc.Org, sc.User, sc.Project, hash([]byte(c.Job))).Scan(&task)
+ AND EXISTS(SELECT 1 FROM image_sources WHERE child=calls.id)=?
+ AND NOT EXISTS(SELECT 1 FROM project_inputs WHERE child=calls.id)`, id, sc.Org, sc.User, sc.Project, hash([]byte(c.Job)), frame).Scan(&task)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Intent{}, ErrMissing
 	}

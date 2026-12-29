@@ -23,7 +23,7 @@ func TestRecoveryConfiguration(t *testing.T) {
 		"CHANNEL_DISCOVERY_ETCD_URL": "", "CHANNEL_DISCOVERY_SCOPE_ID": "", "ETCD_USERNAME": "", "ETCD_PASSWORD": "",
 		"MUSE_STATION": "station", "MUSE_MANAGEMENT_TOKEN": management, "MUSE_IMAGE_TOKEN": key(), "MUSE_VIDEO_TOKEN": key(),
 		"MUSE_IMAGE_BUDGET_TOKEN": key(), "MUSE_VIDEO_BUDGET_TOKEN": key(), "MUSE_DESKTOP": "enabled",
-		"MUSE_ACCOUNT": "account", "MUSE_IMAGE_LOOKUP_TOKEN": "", "MUSE_VIDEO_LOOKUP_TOKEN": "", "MUSE_IMAGE_LOOKUP_ORIGIN": "", "MUSE_VIDEO_LOOKUP_ORIGIN": "",
+		"MUSE_IMAGE_FRAME_ORIGIN": "", "MUSE_IMAGE_FRAME_TOKEN": "", "MUSE_ACCOUNT": "account", "MUSE_IMAGE_LOOKUP_TOKEN": "", "MUSE_VIDEO_LOOKUP_TOKEN": "", "MUSE_IMAGE_LOOKUP_ORIGIN": "", "MUSE_VIDEO_LOOKUP_ORIGIN": "",
 	} {
 		t.Setenv(k, v)
 	}
@@ -50,6 +50,11 @@ func TestRecoveryConfiguration(t *testing.T) {
 	t.Setenv("MUSE_IMAGE_LOOKUP_TOKEN", key())
 	if status() != 409 {
 		t.Fatal("missing verification")
+	}
+	t.Setenv("MUSE_IMAGE_FRAME_ORIGIN", "https://private.frame")
+	t.Setenv("MUSE_IMAGE_FRAME_TOKEN", key())
+	if _, _, err = managedRoutes(db, sc); err == nil {
+		t.Fatal("frame without video")
 	}
 	t.Setenv("MUSE_VIDEO_LOOKUP_ORIGIN", "https://video")
 	t.Setenv("MUSE_VIDEO_LOOKUP_TOKEN", key())

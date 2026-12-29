@@ -18,7 +18,21 @@ func (s *Store) CollectBoundOriginal(ctx context.Context, r Request, controller 
 }
 
 func (s *Store) collectBoundOriginal(ctx context.Context, r Request, path string) error {
-	return s.CollectDesktopStream(ctx, r, func(ctx context.Context, job WebsiteJob) (io.ReadWriteCloser, error) {
+	return s.CollectDesktopStream(ctx, r, s.openBoundOriginal(r, path))
+}
+
+// CollectBoundFrame checks the domain records again after the last byte and
+// before the ledger can commit an original. It cannot submit to the website.
+func (s *Store) CollectBoundFrame(ctx context.Context, r Request, controller string, recheck func(context.Context) error) error {
+	if r.Media != Video || r.Source == nil || r.Import != nil || recheck == nil {
+		return ErrInvalid
+	}
+	open := s.openBoundOriginal(r, filepath.Join(filepath.Dir(controller), "original.sock"))
+	return s.collectDesktopStream(ctx, r, open, recheck)
+}
+
+func (s *Store) openBoundOriginal(r Request, path string) OpenOriginal {
+	return func(ctx context.Context, job WebsiteJob) (io.ReadWriteCloser, error) {
 		c, err := s.ByKey(ctx, r.Scope, r.Key)
 		if err != nil {
 			return nil, err
@@ -78,5 +92,5 @@ func (s *Store) collectBoundOriginal(ctx context.Context, r Request, path string
 		}
 		ok = true
 		return conn, nil
-	})
+	}
 }

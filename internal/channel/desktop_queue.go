@@ -256,3 +256,43 @@ func (r *TextRecovery) Recover(ctx context.Context, id string) error {
 	}
 	return q.CollectBoundOriginal(ctx, intent.Media, intent.DomainTask, intent.Key, r.controller)
 }
+
+// NewFrameRecovery builds a collection-only worker without a submission host.
+func NewFrameRecovery(ctx context.Context, store *core.Store, sc core.Scope, account, proof, controller string, host DesktopHost) (func(context.Context, string) error, error) {
+	if host.Frame == nil || host.Lookup == nil || host.Account != account {
+		return nil, core.ErrInvalid
+	}
+	recovery, err := NewTextRecovery(ctx, store, sc, account, proof, controller, host.Lookup)
+	if err != nil {
+		return nil, err
+	}
+	q := recovery.queue
+	return func(ctx context.Context, id string) error {
+		intent, err := store.FrameRecoveryIntent(ctx, sc, id)
+		if err != nil {
+			return err
+		}
+		if intent.Account != account {
+			return core.ErrAccess
+		}
+		return q.collect(ctx, core.Video, intent.DomainTask, intent.Key, func(r core.Request) error {
+			resolve := FrameResolver(host.Lookup, host.Frame)
+			source, err := resolve(ctx, r)
+			if err != nil {
+				return err
+			}
+			original := r
+			original.Source = source
+			return store.CollectBoundFrame(ctx, original, controller, func(ctx context.Context) error {
+				current, e := resolve(ctx, r)
+				if e != nil {
+					return e
+				}
+				if current == nil || *current != *source {
+					return core.ErrConflict
+				}
+				return nil
+			})
+		})
+	}, nil
+}

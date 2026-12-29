@@ -70,7 +70,6 @@ func (s desktopSender) open(ctx context.Context, r core.Request) (io.ReadWriteCl
 // must be live policy checks, never flags from the MCP request or desktop UI.
 type SubmissionConfig struct {
 	RecoveryConfig
-	Frame        channel.TextReaderBinding
 	Registration func(channel.Principal) channel.DesktopRegistration
 	Allowed      func(channel.Principal, string, string) bool
 }
@@ -111,6 +110,9 @@ func managedSubmission(db *core.Store, sc core.Scope, c Credentials, ib, vb stri
 		}
 	}
 	d := &desktopRecovery{account: cfg.Account, lookup: history}
+	if host.Frame != nil {
+		d.frame = &channel.DesktopHost{Account: cfg.Account, Lookup: lookup, Frame: host.Frame}
+	}
 	if cfg.Discovery != nil {
 		if err := d.bindDiscovery(sc, cfg.RecoveryConfig, c.Management, c.Image, c.Video, ib, vb, cfg.Frame.Token); err != nil {
 			return nil, nil, nil, err

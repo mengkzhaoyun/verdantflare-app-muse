@@ -16,12 +16,14 @@ import (
 
 // Recovery is deliberately independent of submission and catalog registration.
 type RecoveryConfig struct {
+	Frame     channel.TextReaderBinding
 	Account   string
 	Readers   map[core.Media]channel.TextReaderBinding
 	Discovery *channel.Discovery
 }
 
 type recoverySession struct {
+	recoverFrame func(context.Context, string) error
 	execution    http.Handler
 	dispatch     func(context.Context) error
 	verification string
@@ -30,6 +32,7 @@ type recoverySession struct {
 }
 
 type desktopRecovery struct {
+	frame        *channel.DesktopHost
 	attach       func(context.Context, *recoverySession, string) error
 	registration func(channel.Principal) channel.DesktopRegistration
 	account      string
@@ -60,8 +63,28 @@ func managedRecovery(db *core.Store, sc core.Scope, c Credentials, imageBudget, 
 		return nil, nil, err
 	}
 	d := &desktopRecovery{account: cfg.Account, lookup: lookup}
+	if cfg.Frame != (channel.TextReaderBinding{}) {
+		video, ok := cfg.Readers[core.Video]
+		if !ok {
+			return nil, nil, core.ErrInvalid
+		}
+		for _, key := range []string{c.Management, c.Image, c.Video, imageBudget, videoBudget, video.Token, cfg.Readers[core.Image].Token} {
+			if cfg.Frame.Token == key {
+				return nil, nil, core.ErrInvalid
+			}
+		}
+		frames, e := channel.NewImageSourceLookup(sc, cfg.Account, cfg.Frame)
+		if e != nil {
+			return nil, nil, e
+		}
+		read, e := channel.NewSubmissionLookup(sc, cfg.Account, map[core.Media]channel.TextReaderBinding{core.Video: video})
+		if e != nil {
+			return nil, nil, e
+		}
+		d.frame = &channel.DesktopHost{Account: cfg.Account, Lookup: read, Frame: frames}
+	}
 	if cfg.Discovery != nil {
-		if err := d.bindDiscovery(sc, cfg, c.Management, c.Image, c.Video, imageBudget, videoBudget); err != nil {
+		if err := d.bindDiscovery(sc, cfg, c.Management, c.Image, c.Video, imageBudget, videoBudget, cfg.Frame.Token); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -75,6 +98,13 @@ func (d *desktopRecovery) verified(ctx context.Context, db *core.Store, sc core.
 		return
 	}
 	s := &recoverySession{verification: id, recover: q.Recover, requests: make(map[string]bool)}
+	if d.frame != nil {
+		s.recoverFrame, err = channel.NewFrameRecovery(ctx, db, sc, d.account, proof, socket, *d.frame)
+		if err != nil {
+			d.session.Store(nil)
+			return
+		}
+	}
 	if d.attach != nil && d.attach(ctx, s, proof) != nil {
 		s.execution, s.dispatch = nil, nil
 	}
@@ -92,7 +122,7 @@ func (s *recoverySession) claim(request string) bool {
 
 var recoveryID = regexp.MustCompile("^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,191}$")
 
-func (d *desktopRecovery) handler(client *http.Client, scope string) http.Handler {
+func (d *desktopRecovery) handler(client *http.Client, scope string, frame bool) http.Handler {
 	payload, _ := json.Marshal(map[string]string{"scope": scope})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		request := single(r, "X-Request-Id")
@@ -118,7 +148,11 @@ func (d *desktopRecovery) handler(client *http.Client, scope string) http.Handle
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
-		if err := s.recover(r.Context(), args[0]); err != nil {
+		recoverOrder := s.recover
+		if frame {
+			recoverOrder = s.recoverFrame
+		}
+		if recoverOrder == nil || recoverOrder(r.Context(), args[0]) != nil {
 			w.WriteHeader(http.StatusConflict)
 			return
 		}

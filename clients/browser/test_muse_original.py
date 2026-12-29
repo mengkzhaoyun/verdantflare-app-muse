@@ -396,6 +396,51 @@ class ViewerTests(unittest.TestCase):
                 self.assertTrue(payload[:len(data)] == data)
                 self.assertTrue(payload[len(data):].startswith(b'["complete-v1"'))
 
+    @unittest.skipUnless(os.environ.get("MUSE_LOCAL_FIXTURES"), "private archives")
+    def test_transfer_keeps_original_viewer(self):
+        from io import BytesIO
+        from muse_original import verified_viewer
+
+        for media, change in (("image", "duplicate"), ("image", "dialog"),
+                              ("image", "replace"), ("video", "hide")):
+            with self.subTest(media=media, change=change):
+                self.page.goto("https://muse.ai/")
+                trace, identify, data = self.mounted(media)
+                page, sink = self.page, BytesIO()
+
+                class Acks:
+                    count = 0
+
+                    def read(self, n):
+                        self.count += 1
+                        if self.count == 2:
+                            page.evaluate("""change => {
+                              const dialog=document.querySelector('[role=dialog]');
+                              if (change==='duplicate') dialog.append(dialog.querySelector('img').cloneNode(true));
+                              if (change==='dialog') {
+                                const other=dialog.cloneNode(false);
+                                other.append(...dialog.childNodes);
+                                dialog.replaceWith(other);
+                              }
+                              if (change==='hide') dialog.setAttribute('aria-hidden','true');
+                              if (change==='replace') {
+                                const image=dialog.querySelector('img');
+                                const url=URL.createObjectURL(document.querySelector('input').files[0]);
+                                image.__reactFiberTest.memoizedProps.src=image.src=url;
+                                return image.decode();
+                              }
+                            }""", change)
+                        return bytes([1])
+
+                with self.assertRaisesRegex(ComposerStopped, "original_changed"):
+                    with verified_viewer(page, media, trace, current=lambda: True,
+                                         identify=identify) as (result, check):
+                        transfer_original(result, observe=lambda: ("a"*64, check()),
+                                          source=Acks(), sink=sink)
+                header, payload = sink.getvalue().split(b"\n", 1)
+                self.assertIn(b"original-v1", header)
+                self.assertEqual(payload, data[:196608])
+
     def serve(self, media, root=None):
         if root is not None:
             self.prompt = (root / "message.txt").read_text(encoding="utf8")

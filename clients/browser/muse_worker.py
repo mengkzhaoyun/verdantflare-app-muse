@@ -163,7 +163,7 @@ def _collect_original(owner, scope, media, trace, text, check_account, in_thread
                       source, sink, expected_digest):
     from time import monotonic
     from muse_composer import Trace
-    from muse_original import image_identifier, video_identifier, read_viewer, transfer_original, viewer_target
+    from muse_original import image_identifier, video_identifier, verified_viewer, transfer_original, viewer_target
     from muse_response import mounted_activity
 
     if (not isinstance(trace, Trace) or not trace.matches(media) or not callable(in_thread)
@@ -238,10 +238,10 @@ def _collect_original(owner, scope, media, trace, text, check_account, in_thread
             target = viewer_target(page, media)
             if target.count() == 1 and target.evaluate(
                     "n=>n.tagName==='IMG'?n.complete && n.naturalWidth>0:n.readyState>=2", timeout=1500):
-                return target.element_handle(timeout=1500)
-            return None
+                return True
+            return False
 
-        element = wait_for(loaded)
-        result = read_viewer(page, media, trace, current=guard, identify=identify,
-                             expected_digest=expected_digest)
-        transfer_original(result, observe=lambda: (proof, identify(element)), source=source, sink=sink)
+        wait_for(loaded)
+        with verified_viewer(page, media, trace, current=guard, identify=identify,
+                             expected_digest=expected_digest) as (result, recheck):
+            transfer_original(result, observe=lambda: (proof, recheck()), source=source, sink=sink)

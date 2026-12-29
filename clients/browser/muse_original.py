@@ -1,5 +1,6 @@
 """Read a single correlated original from an already mounted Muse viewer."""
 from base64 import b64decode
+from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import re
@@ -53,12 +54,14 @@ def viewer_target(page, media):
 # and object URL for the entire read, including the final authorization check.
 _OPEN = """async (el, [tag, mime, max]) => {
   const src = el.currentSrc;
+  const dialog = el.closest('[role=dialog],dialog[open]');
   const visible = n => n.checkVisibility({opacityProperty:true,visibilityProperty:true})
     && n.getBoundingClientRect().width && n.getBoundingClientRect().height;
   const backdrop = tag === 'img' && el.closest('[role=group][data-media-edit-backdrop]');
   const stable = () => {
     const dialogs = [...document.querySelectorAll('[role=dialog],dialog[open]')].filter(visible);
-    if (dialogs.length !== 1 || !dialogs[0].contains(el)) return false;
+    if (dialogs.length !== 1 || dialogs[0] !== dialog || !dialog.contains(el) ||
+        el.closest('[aria-hidden=true]')) return false;
     const frames = tag === 'img' ? dialogs[0].querySelectorAll('[role=group][data-media-edit-backdrop]') : [];
     if (backdrop ? frames.length!==1 || frames[0]!==backdrop || !visible(backdrop) ||
         backdrop.getAttribute('role')!=='group' || !backdrop.contains(el) : frames.length) return false;
@@ -99,6 +102,13 @@ _OPEN = """async (el, [tag, mime, max]) => {
 
 
 def read_viewer(page, media, trace, *, current, identify, expected_digest=None):
+    with verified_viewer(page, media, trace, current=current, identify=identify,
+                         expected_digest=expected_digest) as (result, _):
+        return result
+
+
+@contextmanager
+def verified_viewer(page, media, trace, *, current, identify, expected_digest=None):
     """identify must link this exact element to the observed activity and job.
 
     The trusted host checks the trace against the ledger. A visible dialog or
@@ -145,11 +155,19 @@ def read_viewer(page, media, trace, *, current, identify, expected_digest=None):
         content = bytes(data)
         data.clear()
         info = measure_original(content, mime, width, height)
-        guard()
-        if identify(element) != trace or handle.evaluate("h=>h.stable()") is not True:
-            raise ComposerStopped("original_changed")
-        guard()
-        return ViewerOriginal(trace, mime, width, height, digest, content, info)
+
+        def recheck():
+            guard()
+            if identify(element) != trace or handle.evaluate("h=>h.stable()") is not True:
+                raise ComposerStopped("original_changed")
+            guard()
+            return trace
+
+        recheck()
+        # Retain only the stability check during transfer. Drop the browser's
+        # decoded byte buffer before waiting for the gateway acknowledgements.
+        handle.evaluate("h=>{delete h.chunk}")
+        yield ViewerOriginal(trace, mime, width, height, digest, content, info), recheck
     except ComposerStopped:
         raise
     except Exception:
@@ -162,6 +180,7 @@ def read_viewer(page, media, trace, *, current, identify, expected_digest=None):
                     item.dispose()
                 except Exception:
                     pass
+
 
 def transfer_original(result, *, observe, source, sink):
     """Private binary pipe for a single output. Reobserve the pinned viewer

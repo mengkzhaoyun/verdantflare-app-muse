@@ -54,7 +54,10 @@ func desktopControllerRoutes(mux *http.ServeMux, sc core.Scope, socket string, d
 	}
 	client, scope := desktopClient(sc, socket)
 	if recovery != nil {
-		mux.Handle("POST /internal/muse/recover-text", recovery.handler(client, scope))
+		mux.Handle("POST /internal/muse/recover-text", recovery.handler(client, scope, false))
+		if recovery.frame != nil {
+			mux.Handle("POST /internal/muse/recover-frame", recovery.handler(client, scope, true))
+		}
 	}
 	// Only remember a successful registration or lookup for this installation.
 	// Browser verification can survive a failed ledger write or gateway restart.
@@ -91,7 +94,7 @@ func desktopControllerRoutes(mux *http.ServeMux, sc core.Scope, socket string, d
 					return
 				}
 			}
-			if recovery != nil && (recovery.attach != nil || recovery.registration != nil) && (act == "check" || act == "confirm") {
+			if recovery != nil && (recovery.attach != nil || recovery.registration != nil || recovery.frame != nil) && (act == "check" || act == "confirm") {
 				if !recovery.busy.TryLock() {
 					fail(409, "DESKTOP_CHANGED")
 					return
