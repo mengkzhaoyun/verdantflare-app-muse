@@ -145,13 +145,13 @@ _OPEN_ORIGINAL = r"""([kind,record])=>{
 
 
 def collect_original(owner, scope, *, media, trace, text, check_account, in_thread,
-                     source, sink, expected_digest=None):
+                     source, sink, expected_digest=None, reconcile=None):
     """Read one previously accepted output. The private host checks the pinned
     trace and account against the ledger, never a URL or job supplied by Studio.
     """
     try:
         _collect_original(owner, scope, media, trace, text, check_account, in_thread,
-                          source, sink, expected_digest)
+                          source, sink, expected_digest, reconcile)
     except ComposerStopped:
         raise
     except Exception:
@@ -160,7 +160,7 @@ def collect_original(owner, scope, *, media, trace, text, check_account, in_thre
 
 
 def _collect_original(owner, scope, media, trace, text, check_account, in_thread,
-                      source, sink, expected_digest):
+                      source, sink, expected_digest, reconcile):
     from time import monotonic
     from muse_composer import Trace
     from muse_original import image_identifier, video_identifier, verified_viewer, transfer_original, viewer_target
@@ -233,6 +233,10 @@ def _collect_original(owner, scope, media, trace, text, check_account, in_thread
             identify = image_identifier(page, trace, text, current=current)
             if identify.detail != pinned:
                 raise ComposerStopped("original_receipt_mismatch")
+        if reconcile is not None:
+            if not guard() or reconcile(proof) is not True:
+                raise ComposerStopped("original_receipt_mismatch")
+            return
         open_one(media, identify.detail)
         def loaded():
             target = viewer_target(page, media)

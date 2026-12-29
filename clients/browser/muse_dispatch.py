@@ -422,7 +422,8 @@ def serve_original(owner, source, sink):
     if len(line) > 2048 or not line.endswith(b"\n"):
         raise ComposerStopped("invalid_original")
     version, scope, media, key, job = json.loads(line)
-    if (version != "collect-v1" or not re.fullmatch("[0-9a-f]{64}", scope)
+    reconcile = version == "reconcile-v1" and job == ""
+    if ((not reconcile and version != "collect-v1") or not re.fullmatch("[0-9a-f]{64}", scope)
             or not re.fullmatch("[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,191}", key)):
         raise ComposerStopped("invalid_original")
     path = _locator_path(owner, scope, media, key)
@@ -440,7 +441,7 @@ def serve_original(owner, source, sink):
     fields = record[:-2]
     tag = record[-1]
     trace = Trace(*fields)
-    if not trace.matches(media) or job != trace.job:
+    if not trace.matches(media) or (not reconcile and job != trace.job):
         raise ComposerStopped("original_receipt_mismatch")
     accepted = None
 
@@ -498,5 +499,9 @@ def serve_original(owner, source, sink):
         return (expected == trace.thread and accepted is not None
                 and verified_text(page, accepted, lambda: True) is not None)
 
+    def confirm(proof):
+        return proof == accepted and unchanged() and approve("confirmed-v1", proof)
+
     collect_original(owner, scope, media=media, trace=trace, text=verified_text, check_account=check,
+                     reconcile=confirm if reconcile else None,
                      in_thread=in_thread, source=source, sink=sink)

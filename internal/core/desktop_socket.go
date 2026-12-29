@@ -3,6 +3,7 @@ package core
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net"
@@ -16,8 +17,7 @@ func (s *Store) CollectBoundOriginal(ctx context.Context, r Request, controller 
 	if r.Source != nil || r.Import != nil || recheck == nil {
 		return ErrInvalid
 	}
-	open := s.openBoundOriginal(r, filepath.Join(filepath.Dir(controller), "original.sock"))
-	return s.collectDesktopStream(ctx, r, open, recheck)
+	return s.recoverBound(ctx, r, controller, recheck)
 }
 
 // CollectBoundFrame checks the domain records again after the last byte and
@@ -26,11 +26,37 @@ func (s *Store) CollectBoundFrame(ctx context.Context, r Request, controller str
 	if r.Media != Video || r.Source == nil || r.Import != nil || recheck == nil {
 		return ErrInvalid
 	}
-	open := s.openBoundOriginal(r, filepath.Join(filepath.Dir(controller), "original.sock"))
-	return s.collectDesktopStream(ctx, r, open, recheck)
+	return s.recoverBound(ctx, r, controller, recheck)
 }
 
-func (s *Store) openBoundOriginal(r Request, path string) OpenOriginal {
+// A disconnect after pin but before done leaves the order Unknown.
+// Reconcile only the original sender's stored trace, never a browser candidate.
+func (s *Store) recoverBound(ctx context.Context, r Request, controller string, recheck func(context.Context) error) error {
+	c, err := s.ByKey(ctx, r.Scope, r.Key)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(filepath.Dir(controller), "original.sock")
+	if c.State == Unknown {
+		if !c.Matches(r) || c.Account != r.Account || c.Media != r.Media {
+			return ErrConflict
+		}
+		if _, err = s.recoveryIntent(ctx, r.Scope, c.ID, r.Source != nil); err != nil {
+			return err
+		}
+		if err = recheck(ctx); err != nil {
+			return err
+		}
+		conn, err := s.openBoundOriginal(r, path, recheck)(ctx, WebsiteJob{Account: c.Account, Media: c.Media})
+		if err != nil {
+			return err
+		}
+		conn.Close()
+	}
+	return s.collectDesktopStream(ctx, r, s.openBoundOriginal(r, path, nil), recheck)
+}
+
+func (s *Store) openBoundOriginal(r Request, path string, reconcile func(context.Context) error) OpenOriginal {
 	return func(ctx context.Context, job WebsiteJob) (io.ReadWriteCloser, error) {
 		c, err := s.ByKey(ctx, r.Scope, r.Key)
 		if err != nil {
@@ -58,13 +84,21 @@ func (s *Store) openBoundOriginal(r Request, path string) OpenOriginal {
 		}
 		identity, _ := json.Marshal([]string{r.Org, r.User, r.Project})
 		request := []string{"collect-v1", hash(identity), string(job.Media), r.Key, job.Job}
+		phases := []string{"locate-v1", "verify-v1"}
+		if reconcile != nil {
+			if c.State != Unknown || job.Job != "" {
+				return nil, ErrState
+			}
+			request[0] = "reconcile-v1"
+			phases = append(phases, "confirmed-v1")
+		}
 		if err = json.NewEncoder(conn).Encode(request); err != nil {
 			return nil, err
 		}
 		stream := originalTransfer{in: bufio.NewReaderSize(conn, 4096)}
 		// The locator has no live account proof. Check the persisted trace
 		// before browser startup, then require the observed owner as well.
-		for _, phase := range []string{"locate-v1", "verify-v1"} {
+		for _, phase := range phases {
 			seen, extra, err := stream.header(ctx, phase, job.Media)
 			if err != nil {
 				return nil, err
@@ -72,7 +106,33 @@ func (s *Store) openBoundOriginal(r Request, path string) OpenOriginal {
 			if len(extra) != 0 || stream.in.Buffered() != 0 {
 				return nil, ErrInvalid
 			}
-			if phase == "locate-v1" {
+			if reconcile != nil {
+				b := verifier.binding
+				if !seen.Trace.valid(b.Media) || (phase == "locate-v1") != (seen.Proof == "") {
+					return nil, ErrInvalid
+				}
+				if phase != "locate-v1" {
+					if err = s.VerifyDesktopOwner(ctx, b.Scope, b.Account, seen.Proof); err != nil {
+						return nil, err
+					}
+				}
+				if err = reconcile(ctx); err != nil {
+					return nil, err
+				}
+				if phase == "confirmed-v1" {
+					err = s.ReconcileReceipt(ctx, b, seen.Trace)
+				} else {
+					err = s.change(ctx, b, func(tx *sql.Tx, current Call) error {
+						if current.State != Unknown || !current.Matches(r) {
+							return ErrState
+						}
+						if e := checkAccess(ctx, tx, b, current); e != nil {
+							return e
+						}
+						return matchReceipt(ctx, tx, current, seen.Trace.Job, &seen.Trace)
+					})
+				}
+			} else if phase == "locate-v1" {
 				if seen.Proof != "" {
 					return nil, ErrInvalid
 				}
