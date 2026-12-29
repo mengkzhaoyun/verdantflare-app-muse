@@ -34,6 +34,7 @@ type recoverySession struct {
 }
 
 type desktopRecovery struct {
+	projectImage func(context.Context, channel.Principal, string) (channel.ProjectTask, error)
 	collect      channel.CollectionNotice
 	frame        *channel.DesktopHost
 	attach       func(context.Context, *recoverySession, string) error
@@ -66,6 +67,12 @@ func managedRecovery(db *core.Store, sc core.Scope, c Credentials, imageBudget, 
 		return nil, nil, err
 	}
 	d := &desktopRecovery{account: cfg.Account, lookup: lookup}
+	if b, ok := cfg.Readers[core.Image]; ok {
+		d.projectImage, err = channel.NewProjectImageLookup(sc, cfg.Account, b)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	if err = d.bindCollection(sc, c, cfg, imageBudget, videoBudget); err != nil {
 		return nil, nil, err
 	}
@@ -121,7 +128,7 @@ func (d *desktopRecovery) verified(ctx context.Context, db *core.Store, sc core.
 		d.session.Store(nil)
 		return
 	}
-	s := &recoverySession{verification: id, recover: q.Recover, requests: make(map[string]bool)}
+	s := &recoverySession{verification: id, recover: q.WithProjectImages(d.projectImage), requests: make(map[string]bool)}
 	if d.frame != nil {
 		s.recoverFrame, err = channel.NewFrameRecovery(ctx, db, sc, d.account, proof, socket, *d.frame)
 		if err != nil {

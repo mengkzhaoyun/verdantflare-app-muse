@@ -68,7 +68,7 @@ def handoff(cfg, work, project, images, videos, adapter, transport_type):
     frame = loaded.frame
     if phase == "frame-lookup":
         def resolve(pin):
-            return image_host.resolve_frame(image_store, scope=scope if cfg["mode"] == "text" else project, account=account,
+            return image_host.resolve_frame(image_store, scope=scope, account=account,
                                             frame=pin, read_result=read)
         source = resolve(frame)
         for wrong in (replace(frame, artifact_id="vfa1_" + _uuid7()), replace(frame, sha256="0" * 64)):

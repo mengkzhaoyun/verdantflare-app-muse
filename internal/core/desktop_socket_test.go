@@ -16,13 +16,17 @@ import (
 )
 
 func TestDesktopOriginalSocket(t *testing.T) {
-	for _, media := range []Media{Image, Video} {
+	for _, tc := range []struct {
+		media   Media
+		purpose string
+	}{{Image, ""}, {Video, ""}, {Image, "edit"}, {Image, "reference"}} {
+		media := tc.media
 		for _, pending := range []bool{false, true} {
 			mode := "/accepted"
 			if pending {
 				mode = "/lost-confirmation"
 			}
-			t.Run(string(media)+mode, func(t *testing.T) {
+			t.Run(string(media)+tc.purpose+mode, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 110*time.Second)
 				defer cancel()
 				db, err := Open(ctx, filepath.Join(t.TempDir(), "ledger.db"))
@@ -35,8 +39,32 @@ func TestDesktopOriginalSocket(t *testing.T) {
 				must(t, err)
 				must(t, db.BindDesktopAccount(ctx, r.Scope, proof))
 				must(t, db.SetGrant(ctx, r.Org, r.Account, media, true))
+				resolve := db.TextRecoveryIntent
+				recoverOriginal := db.CollectBoundOriginal
+				var base []byte
+				var refs []ReferenceData
+				if tc.purpose != "" {
+					resolve = db.ProjectImageRecoveryIntent
+					recoverOriginal = db.CollectBoundProjectImage
+					r.Import = &ProjectInput{Revision: "00000000-0000-4000-8000-000000000004"}
+					if tc.purpose == "edit" {
+						base = []byte("original")
+						r.Operation = "edit"
+						r.Import.Artifact = "vfa1_00000000-0000-7000-8000-000000000001"
+						r.Import.SHA256 = hash(base)
+					}
+					refs = []ReferenceData{{"vfa1_00000000-0000-7000-8000-000000000002", []byte("second")}, {"vfa1_00000000-0000-7000-8000-000000000003", []byte("third")}}
+					for _, ref := range refs {
+						r.Import.References = append(r.Import.References, Reference{ref.Artifact, hash(ref.Data)})
+					}
+				}
 				fixture := queuedSession(t, db, r)
-				call, err := db.Claim(ctx, r)
+				var call Call
+				if r.Import != nil {
+					call, err = db.ClaimImport(ctx, r, base, refs...)
+				} else {
+					call, err = db.Claim(ctx, r)
+				}
 				must(t, err)
 				trace := WebsiteTrace{"thread", "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002", "call_" + strings.Repeat("1", 32)}
 				name := "I5-iceland.webp"
@@ -45,10 +73,19 @@ func TestDesktopOriginalSocket(t *testing.T) {
 					name = "V4-iceland-original.mp4"
 				}
 				binding := call.Binding(r.Scope)
-				_, err = db.TextRecoveryIntent(ctx, r.Scope, call.ID)
+				_, err = resolve(ctx, r.Scope, call.ID)
 				expect(t, err, ErrMissing)
 				must(t, db.pinWebsiteReceipt(ctx, binding, r, WebsiteAcceptance{WebsiteIntent: fixture.ready.WebsiteIntent, Job: trace.Job}, trace))
-				intent, err := db.TextRecoveryIntent(ctx, r.Scope, call.ID)
+				if r.Import != nil {
+					_, e := db.TextRecoveryIntent(ctx, r.Scope, call.ID)
+					expect(t, e, ErrMissing)
+					changed := *r.Import
+					changed.References = []Reference{r.Import.References[1], r.Import.References[0]}
+					wrong := r
+					wrong.Import = &changed
+					expect(t, db.CollectBoundProjectImage(ctx, wrong, "invalid", func(context.Context) error { return nil }), ErrConflict)
+				}
+				intent, err := resolve(ctx, r.Scope, call.ID)
 				must(t, err)
 				if intent.State != Unknown || intent.Job != "" {
 					t.Fatal("expected a pinned but unacknowledged order")
@@ -61,9 +98,9 @@ func TestDesktopOriginalSocket(t *testing.T) {
 				defer os.RemoveAll(dir)
 				path := filepath.Join(dir, "original.sock")
 				controller := filepath.Join(dir, "control.sock")
-				expect(t, db.CollectBoundOriginal(ctx, r, controller, nil), ErrInvalid)
+				expect(t, recoverOriginal(ctx, r, controller, nil), ErrInvalid)
 				collect := func() error {
-					return db.CollectBoundOriginal(ctx, r, controller, func(context.Context) error { return nil })
+					return recoverOriginal(ctx, r, controller, func(context.Context) error { return nil })
 				}
 				ln, err := net.Listen("unix", path)
 				must(t, err)
@@ -125,7 +162,7 @@ func TestDesktopOriginalSocket(t *testing.T) {
 					})
 					if badPhase == "revoked" {
 						checks := 0
-						expect(t, db.CollectBoundOriginal(ctx, r, controller, func(context.Context) error {
+						expect(t, recoverOriginal(ctx, r, controller, func(context.Context) error {
 							checks++
 							if checks == 4 {
 								return ErrAccess

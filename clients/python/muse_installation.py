@@ -216,14 +216,23 @@ def collect_original(media, task, slot, *, station, allowed, expected_image=None
     task = Orders._id(task)
     store, authorized = _domain(media, scope, account, readonly=False)
 
+    installation = scope
+
     def check(sc, domain, tid):
         return ((sc, domain, tid) == (scope, media, task)
-                and allowed(scope, media, account, task, slot) is True
-                and authorized(scope, media, account, task))
+                and allowed(installation, media, account, task, slot) is True
+                and authorized(installation, media, account, task))
 
     if not check(scope, media, task):
         raise ProjectMismatch("archive_authorization_required")
     journal = ProjectJournal(path)
+    if media == "image":
+        # The collection notice selects only the task. Resolve the revision
+        # from the original registration, never from current creation settings.
+        scope = journal.load(store, media=media, scope=installation, account=account,
+                             task=task, resolve_image=True).scope
+        if not check(scope, media, task):
+            raise ProjectMismatch("archive_authorization_required")
     identity = dict(scope=scope, account=account, task=task, slot=slot)
     with managed_reader(origin=origin, token=token, media=media, scope=scope) as reader:
         data = journal.result(store, reader, expected_image=expected_image, **identity)

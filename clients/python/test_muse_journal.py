@@ -235,6 +235,12 @@ class ProjectJournalTest(unittest.TestCase):
             return self.host.select_frame(self.store, artifact_id=version, read_result=read, **self.scope_args)
 
         self.assertEqual(select(frame.artifact_id, lambda *_: result)[0], frame)
+        installed = TextScope(self.scope.organization_id, self.scope.user_id, self.scope.project_id)
+        self.assertEqual(self.host.select_frame(self.store, scope=installed, account="account",
+                                              artifact_id=frame.artifact_id, read_result=lambda *_: result)[0], frame)
+        with self.assertRaises(ProjectMismatch):
+            self.host.select_frame(self.store, scope=replace(installed, project_id="other"), account="account",
+                                   artifact_id=frame.artifact_id, read_result=lambda *_: result)
         with self.assertRaises(ProjectMismatch):
             select(frame.artifact_id, lambda *_: dict(result, status="failed"))
         with self.assertRaises(ProjectMismatch):

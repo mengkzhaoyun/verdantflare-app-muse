@@ -29,6 +29,18 @@ func (s *Store) CollectBoundFrame(ctx context.Context, r Request, controller str
 	return s.recoverBound(ctx, r, controller, recheck)
 }
 
+// CollectBoundProjectImage recovers only the accepted output. Do not download
+// the original input again or open the composer during recovery.
+func (s *Store) CollectBoundProjectImage(ctx context.Context, r Request, controller string, recheck func(context.Context) error) error {
+	if r.Media != Image || r.Source != nil || r.Import == nil || !r.Import.ValidImageInput(r.Operation) || recheck == nil {
+		return ErrInvalid
+	}
+	if _, err := s.RecoverRequest(ctx, r); err != nil {
+		return err
+	}
+	return s.recoverBound(ctx, r, controller, recheck)
+}
+
 // A disconnect after pin but before done leaves the order Unknown.
 // Reconcile only the original sender's stored trace, never a browser candidate.
 func (s *Store) recoverBound(ctx context.Context, r Request, controller string, recheck func(context.Context) error) error {
@@ -41,7 +53,7 @@ func (s *Store) recoverBound(ctx context.Context, r Request, controller string, 
 		if !c.Matches(r) || c.Account != r.Account || c.Media != r.Media {
 			return ErrConflict
 		}
-		if _, err = s.recoveryIntent(ctx, r.Scope, c.ID, r.Source != nil); err != nil {
+		if _, err = s.recoveryIntent(ctx, r.Scope, c.ID, r.Source != nil, r.Import != nil); err != nil {
 			return err
 		}
 		if err = recheck(ctx); err != nil {

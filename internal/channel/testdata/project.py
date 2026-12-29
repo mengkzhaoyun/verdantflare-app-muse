@@ -186,11 +186,37 @@ def check(domain):
                 assert [track["codec"] for track in info["audio_tracks"]] == ["aac"]
             total = 2 if is_image and cfg["mode"] == "reference" else 1
             assert info["output_count"] == total and info["size"] == path.stat().st_size
-            check_registration(work, store, scope, task, domain, account, path.read_bytes(), 0, total)
+            def collect(index):
+                if not is_image or cfg["mode"] == "text" or cfg["phase"] == "legacy-result":
+                    return None
+
+                def archive(station):
+                    from contextlib import nullcontext
+                    from unittest.mock import patch
+                    from muse_installation import collect_original
+                    installation = TextScope(scope.organization_id, scope.user_id, scope.project_id)
+                    secret = os.getenv("MUSE_TEST_STATION_AUTH", "fixture")
+                    if not os.getenv("MUSE_TEST_STATION_URL"):
+                        station.headers["Authorization"] = "Bearer " + secret
+                    env = dict(IMAGE_ARTIFACT_SERVICE_URL=str(station.base_url).rstrip("/"),
+                               IMAGE_ARTIFACT_SERVICE_TOKEN=secret, IMAGE_PROJECT_SERVICE_TOKEN="p"*32,
+                               MUSE_IMAGE_PROJECT_REVISION="00000000-0000-7000-8000-000000000099")
+                    def allowed(sc, media, bound, tid, slot=index):
+                        return (sc, media, bound, tid, slot) == (installation, domain, account, task, index)
+                    with patch.dict(os.environ, env), patch("muse_installation._config", return_value=(
+                            work / "host.db", installation, account, "m"*32)), patch(
+                            "muse_installation._domain", return_value=(store, allowed)), patch(
+                            "muse_managed.managed_reader", return_value=nullcontext(orders)):
+                        return collect_original(domain, task, index, station=station, allowed=allowed,
+                                                expected_image=expected_image if index == 0 else None)
+                return archive
+
+            check_registration(work, store, scope, task, domain, account, path.read_bytes(), 0, total,
+                               collect=collect(0))
             if total == 2:
                 second = journal.result(store, orders, slot=1, **args)
                 assert second == (Path(cfg["fixtures"]) / "I3-lake.webp").read_bytes()
-                check_registration(work, store, scope, task, domain, account, second, 1, total)
+                check_registration(work, store, scope, task, domain, account, second, 1, total, collect=collect(1))
             journal.recover(store, orders, **args)
             assert store.get(task).status == ("completed" if is_image else "succeeded")
             if os.getenv("MUSE_TEST_STATION_URL"):

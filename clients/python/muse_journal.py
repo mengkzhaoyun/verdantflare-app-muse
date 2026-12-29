@@ -99,7 +99,9 @@ class IntentReader:
         """Image host only. read_result enforces current project, owner and rating."""
         if not isinstance(frame, RegisteredFrame):
             raise ProjectMismatch("invalid_registered_frame")
-        loaded = self.load(image_store, media="image", scope=scope, account=account, task=frame.image_task)
+        from muse_task import TextScope
+        loaded = self.load(image_store, media="image", scope=scope, account=account,
+                           task=frame.image_task, resolve_image=isinstance(scope, TextScope))
         fresh = read_result(frame.image_task, frame.slot)
         if RegisteredFrame.from_result(fresh, scope, frame.image_task, frame.slot) != frame:
             raise ProjectMismatch("wrong_input_version")

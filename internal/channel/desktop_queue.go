@@ -262,15 +262,65 @@ func NewTextRecovery(ctx context.Context, store *core.Store, sc core.Scope, acco
 }
 
 func (r *TextRecovery) Recover(ctx context.Context, id string) error {
+	return r.WithProjectImages(nil)(ctx, id)
+}
+
+// WithProjectImages extends only the explicit original lookup. A text order
+// never falls through to another reader after a failed domain check.
+func (r *TextRecovery) WithProjectImages(image func(context.Context, Principal, string) (ProjectTask, error)) func(context.Context, string) error {
 	q := r.queue
-	intent, err := q.store.TextRecoveryIntent(ctx, q.scope, id)
-	if err != nil {
-		return err
+	return func(ctx context.Context, id string) error {
+		intent, err := q.store.TextRecoveryIntent(ctx, q.scope, id)
+		if err == nil {
+			if intent.Account != q.host.Account {
+				return core.ErrAccess
+			}
+			return q.CollectBoundOriginal(ctx, intent.Media, intent.DomainTask, intent.Key, r.controller)
+		}
+		if err != core.ErrMissing || image == nil {
+			return err
+		}
+		intent, err = q.store.ProjectImageRecoveryIntent(ctx, q.scope, id)
+		if err != nil {
+			return err
+		}
+		if intent.Account != q.host.Account {
+			return core.ErrAccess
+		}
+		if !q.busy.TryLock() {
+			return core.ErrBusy
+		}
+		defer q.busy.Unlock()
+		p := Principal{q.scope, core.Image}
+		resolve := func(ctx context.Context) (core.Request, error) {
+			task, e := image(ctx, p, intent.DomainTask)
+			if e != nil {
+				return core.Request{}, e
+			}
+			req := task.Intent.request(p)
+			if req.Key != intent.Key || req.DomainTask != intent.DomainTask || req.Account != intent.Account || task.Kind != "user_import" {
+				return core.Request{}, core.ErrConflict
+			}
+			snapshot := func(context.Context, Principal, string) (ProjectTask, error) { return task, nil }
+			pin, e := ProjectResolver(snapshot)(ctx, req)
+			if e != nil {
+				return core.Request{}, e
+			}
+			if pin == nil || !pin.ValidImageInput(req.Operation) {
+				return core.Request{}, core.ErrConflict
+			}
+			req.Import = pin
+			return q.store.RecoverRequest(ctx, req)
+		}
+		request, err := resolve(ctx)
+		if err != nil {
+			return err
+		}
+		return q.store.CollectBoundProjectImage(ctx, request, r.controller, func(ctx context.Context) error {
+			_, e := resolve(ctx)
+			return e
+		})
 	}
-	if intent.Account != q.host.Account {
-		return core.ErrAccess
-	}
-	return q.CollectBoundOriginal(ctx, intent.Media, intent.DomainTask, intent.Key, r.controller)
 }
 
 // NewFrameRecovery builds a collection-only worker without a submission host.
