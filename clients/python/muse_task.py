@@ -92,7 +92,7 @@ class ProjectTask:
         return reader.read(self.pin, purpose=self.purpose)
 
 
-def load_project_task(store, *, media, scope, account, expected):
+def load_project_task(store, *, media, scope, account, expected, for_submission=False):
     """The host supplies an independently saved intent and authenticated scope."""
     if (media not in ("image", "video") or not isinstance(scope, (ProjectScope, TextScope))
             or not all(isinstance(v, str) and v.strip() for v in asdict(scope).values())
@@ -100,7 +100,16 @@ def load_project_task(store, *, media, scope, account, expected):
             or expected.get("schema_version") != 1 or expected.get("channel_account_id") != account):
         raise ProjectMismatch("wrong_task_scope")
     task = Orders._id(expected.get("domain_task_id"))
-    return validate_record(store.get(task), media, scope, account, expected)
+    record = store.get(task)
+    loaded = validate_record(record, media, scope, account, expected)
+    if for_submission:
+        # During the private handoff the domain can observe the ledger claim
+        # before the browser click. Completed and cancelled tasks are read-only.
+        phase = record.phase if media == "image" else record.runtime_stage
+        if record.artifact_id or not (record.status == "queued" or
+                                      (record.status == "running" and phase == "muse_acceptance_unknown")):
+            raise ProjectMismatch("conflicting_domain_status")
+    return loaded
 
 
 def validate_record(record, media, scope, account, expected):

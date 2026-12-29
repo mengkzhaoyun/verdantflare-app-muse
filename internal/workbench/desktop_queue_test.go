@@ -61,6 +61,23 @@ func TestManagedDesktopQueue(t *testing.T) {
 			task.Scope.Org, task.Scope.User, task.Scope.Project = sc.Org, sc.User, sc.Project
 			task.Media, task.Kind, task.Purpose = media, "text", "generate"
 			check(t, json.Unmarshal(body, &task.Intent))
+			mode := "normal"
+			work := t.TempDir()
+			if os.Getenv("MUSE_DOMAIN_CHECKOUT") != "" && os.Getenv("MUSE_BROWSER_TEST") == "1" {
+				mode = "stored"
+				prepare := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "../core/testdata/stored.py", string(media), work)
+				prepare.Stderr = os.Stderr
+				prepare.Stdin = strings.NewReader(account + "\n")
+				snapshot, e := prepare.Output()
+				check(t, e)
+				if bytes.Contains(snapshot, []byte("prompt")) {
+					t.Fatal("prompt exposed in private lookup")
+				}
+				task = channel.ProjectTask{}
+				check(t, json.Unmarshal(snapshot, &task))
+				body, e = json.Marshal(task.Intent)
+				check(t, e)
+			}
 			enabled, opens := false, 0
 			stopOnOpen := false
 			var rejected bytes.Buffer
@@ -71,7 +88,7 @@ func TestManagedDesktopQueue(t *testing.T) {
 					return enabled && p.Media == media && m == model && op == string(media)+".generate"
 				},
 				Lookup: func(_ context.Context, p channel.Principal, id string) (channel.ProjectTask, error) {
-					if p.Scope != sc || p.Media != media || id != "task-composer" {
+					if p.Scope != sc || p.Media != media || id != task.Intent.Task {
 						return channel.ProjectTask{}, core.ErrAccess
 					}
 					return task, nil
@@ -86,7 +103,7 @@ func TestManagedDesktopQueue(t *testing.T) {
 					if os.Getenv("MUSE_BROWSER_TEST") != "1" {
 						return nil, nil, nil, core.ErrBusy
 					}
-					process = exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "../core/testdata/composer.py", string(r.Media), "normal")
+					process = exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "../core/testdata/composer.py", string(r.Media), mode, work, r.DomainTask)
 					process.Stderr = os.Stderr
 					out, e := process.StdoutPipe()
 					check(t, e)

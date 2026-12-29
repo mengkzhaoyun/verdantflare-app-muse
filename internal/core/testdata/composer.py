@@ -14,7 +14,7 @@ from muse_desktop import Controller, Viewer
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "clients/python"))
 from muse_task import TextScope, validate_record
 from muse_orders import Orders
-from muse_dispatch import DesktopStream, dispatch_task
+from muse_dispatch import DesktopStream, dispatch_task, dispatch_stored, render_message
 from types import SimpleNamespace
 from hashlib import sha256
 from muse_response import observe_submission
@@ -67,6 +67,32 @@ def run(pw, root, media):
         return subscribe
 
     account = input()
+    if sys.argv[2] == "stored":
+        from stored import stores
+        store, journal, scope_obj = stores(media, Path(sys.argv[3]))
+        first = "请生成一张图片。画面比例 16:9。" if media == "image" else "请生成一段视频。画面比例 16:9。时长 5 秒。"
+        payload["message"] = first + "\n冰岛湖面，薄雾随风飘动。"
+        with patch.object(Viewer, "launch", launch):
+            dispatch_stored(owner, journal, store, media=media, scope=scope_obj, account=account,
+                            task_id=sys.argv[4], observe=observe, stream=DesktopStream(sys.stdin, sys.stdout))
+        assert len(requests) == 1 and owner.worker_cancel is None
+        # A later cancellation must block fresh submission without hiding history.
+        from muse_project import ProjectMismatch
+        task_id = sys.argv[4]
+        if media == "image":
+            store.update_status(task_id, "canceled")
+        else:
+            store.update(store.get(task_id), status="cancelled")
+        identity = dict(media=media, scope=scope_obj, account=account, task=task_id)
+        journal.load(store, **identity)
+        try:
+            journal.load(store, **identity, for_submission=True)
+        except ProjectMismatch as exc:
+            assert str(exc) == "conflicting_domain_status"
+        else:
+            raise AssertionError("cancelled task still dispatchable")
+        return
+
     model = "muse-" + media + "-2"
     image = media == "image"
     params = {"engine" if image else "route": "muse", "project_id": "project",
@@ -80,6 +106,11 @@ def run(pw, root, media):
                       image_output=dict(artifact_id=artifact, image_task="imgtask-1111111111111111",
                                         slot=0, sha256=digest))
         attachments = (Attachment(data, "image/webp", digest),)
+
+    prefix = "请生成一张图片。" if image else "请生成一段视频。"
+    if attachments:
+        prefix = "请以第一张附件图片为首帧生成一段视频。时长 5 秒。"
+    payload["message"] = prefix + "\ntest prompt"
 
     def verify(box, expected_files):
         hashes = box.locator("input").evaluate("""async n => Promise.all([...n.files].map(async f =>
@@ -103,9 +134,9 @@ def run(pw, root, media):
             super().send(event)
 
     with patch.object(Viewer, "launch", launch):
-        dispatch_task(owner, task, observe=observe, stream=TestStream(sys.stdin, sys.stdout),
+        dispatch_task(owner, task, reload_task=lambda: task, observe=observe, stream=TestStream(sys.stdin, sys.stdout),
                       attachments=attachments, verify_files=verify,
-                      render=lambda t: t.arguments()["parameters"]["prompt"])
+                      render=render_message)
     assert len(requests) == 1 and owner.worker_cancel is None
 
 

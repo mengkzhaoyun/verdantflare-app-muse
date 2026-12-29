@@ -81,7 +81,7 @@ class ProjectJournal:
                 raise ProjectMismatch("conflicting_original_intent")
         return loaded
 
-    def load(self, store, *, media, scope, account, task):
+    def load(self, store, *, media, scope, account, task, for_submission=False):
         """Resume by authorized identity and task ID without trusting the live parameters."""
         identity = (scope.organization_id, media, Orders._id(task))
         with closing(sqlite3.connect(self.path)) as db:
@@ -94,7 +94,8 @@ class ProjectJournal:
         if (expected["domain_task_id"] != task or expected["idempotency_key"] != row[1]
                 or binding["media"] != media or binding["scope"] != asdict(scope)):
             raise ProjectMismatch("wrong_task_scope")
-        loaded = load_project_task(store, media=media, scope=scope, account=account, expected=expected)
+        loaded = load_project_task(store, media=media, scope=scope, account=account, expected=expected,
+                                   for_submission=for_submission)
         if self._encode(loaded) != row[0]:
             raise ProjectMismatch("conflicting_original_intent")
         return loaded

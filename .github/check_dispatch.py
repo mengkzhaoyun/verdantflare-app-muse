@@ -97,7 +97,7 @@ def check(root):
             owner = Controller(root, Viewer(), lambda: True)
             owner.handle("status", {"scope": scope})
             try:
-                dispatch_task(owner, task, render=lambda item: item.media,
+                dispatch_task(owner, task, reload_task=lambda: task, render=lambda item: item.media,
                               observe=lambda page: observe(page, media),
                               stream=SimpleNamespace(exchange=record, send=record))
             finally:
