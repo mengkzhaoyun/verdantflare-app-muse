@@ -130,7 +130,10 @@ class Viewer:
             self.fit = WindowFit()
         page = self.browser.pages[0]
         self.track_account_link(page)
-        response = page.goto(HOME, wait_until="commit", timeout=7000)
+        # Manual login can display the loading page immediately. The worker
+        # inspects the account as soon as launch returns and needs a parsed DOM.
+        response = page.goto(HOME, wait_until="commit" if interactive else "domcontentloaded",
+                             timeout=7000)
         if response is None or response.status >= 500:
             raise RuntimeError("navigation")
 

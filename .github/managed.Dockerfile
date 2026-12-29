@@ -13,7 +13,7 @@ COPY requirements.txt /opt/requirements.txt
 RUN python3 -m venv /opt/browser && /opt/browser/bin/pip install --no-cache-dir -r /opt/requirements.txt
 COPY brand_desktop.py index.html /opt/branding/
 RUN python3 /opt/branding/brand_desktop.py /usr/share/kasmvnc/www /opt/branding/index.html
-COPY muse_desktop.py /opt/muse_desktop.py
+COPY muse_desktop.py muse_dispatch.py muse_worker.py muse_response.py muse_composer.py /opt/
 COPY --chmod=0555 muse /muse
 USER 65532:65532
 ENV MUSE_MODE=managed MUSE_BIND=0.0.0.0 MUSE_DB=/data/orders.db

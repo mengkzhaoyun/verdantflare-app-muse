@@ -79,13 +79,14 @@ jobs:
           context="$RUNNER_TEMP/muse-image"
           mkdir -p "$context/rootfs/data"
           (cd "$RUNNER_TEMP/$NAME" && go build -mod=readonly -trimpath -buildvcs=false -o "$context/muse" ./cmd/muse)
-          cp "$RUNNER_TEMP/$NAME/clients/browser/"{requirements.txt,muse_desktop.py} "$context/"
+          cp "$RUNNER_TEMP/$NAME/clients/browser/"{requirements.txt,muse_desktop.py,muse_dispatch.py,muse_worker.py,muse_response.py,muse_composer.py} "$context/"
           cp .github/brand_desktop.py "$RUNNER_TEMP/$NAME/internal/workbench/index.html" "$context/"
           docker build --platform linux/amd64 --file .github/managed.Dockerfile \
             --label "org.opencontainers.image.version=$version" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag "$image" "$context"
           python -I -B .github/check_image.py "$image"
           docker run -i --rm --network=none --read-only --tmpfs /tmp:rw,mode=1777 --cap-drop=ALL --security-opt=no-new-privileges --entrypoint /opt/browser/bin/python "$image" -B - < .github/check_desktop.py
+          docker run -i --rm --network=none --read-only --tmpfs /tmp:rw,mode=1777 --cap-drop=ALL --security-opt=no-new-privileges --entrypoint /opt/browser/bin/python "$image" -B - < .github/check_dispatch.py
           docker image inspect --format '{{.Id}}' "$image" > "$NAME.image-id"
           printf '%s\n' "$GITHUB_SHA" > "$NAME.commit"
           docker save "$image" | gzip -n > "$NAME.image.tar.gz"
