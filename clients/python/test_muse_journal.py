@@ -129,6 +129,15 @@ class ProjectJournalTest(unittest.TestCase):
             db.execute("""INSERT INTO muse_uploads(call_id,slot,write_id,upload,artifact,version,ref)
                           VALUES(?,?,?,?,?,?,?)""", ("call", 1, "write", "upload", "artifact", version, json.dumps(ref)))
 
+        def select(version, read):
+            return self.host.select_frame(self.store, artifact_id=version, read_result=read, **self.scope_args)
+
+        self.assertEqual(select(frame.artifact_id, lambda *_: result)[0], frame)
+        with self.assertRaises(ProjectMismatch):
+            select(frame.artifact_id, lambda *_: dict(result, status="failed"))
+        with self.assertRaises(ProjectMismatch):
+            select("vfa1_00000000-0000-7000-8000-000000000002", lambda *_: result)
+
         def resolve(read):
             return ProjectJournal(self.path).resolve_frame(self.store, frame=frame, read_result=read,
                                                           **self.scope_args)

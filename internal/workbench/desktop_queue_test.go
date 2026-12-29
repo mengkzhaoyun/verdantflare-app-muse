@@ -134,24 +134,7 @@ func testManagedDesktopQueue(t *testing.T, recoverMissing bool) {
 					if recoverMissing {
 						process.Args = append(process.Args, "recover")
 						process.Env = append(os.Environ(), "TEST_INPUT_READER="+string(readerConfig))
-						dir, e := os.MkdirTemp("", "send-")
-						check(t, e)
-						t.Cleanup(func() { os.RemoveAll(dir) })
-						ln, e := net.Listen("unix", filepath.Join(dir, "submit.sock"))
-						check(t, e)
-						defer ln.Close()
-						sender := desktopSender{scope: sc, account: account, controller: filepath.Join(dir, "control.sock"),
-							verification: "abcdefff-0000-4000-8000-000000000003", revision: "abcdefff-0000-4000-8000-000000000002"}
-						pipe, _, _, e := sender.open(ctx, r)
-						check(t, e)
-						t.Cleanup(func() { pipe.Close() })
-						conn, e := ln.Accept()
-						check(t, e)
-						t.Cleanup(func() { conn.Close() })
-						check(t, conn.SetDeadline(time.Now().Add(time.Minute)))
-						process.Stdin, process.Stdout, process.Stderr = conn, conn, os.Stderr
-						process.WaitDelay = 3 * time.Second
-						check(t, process.Start())
+						pipe := openTestSender(t, ctx, sc, account, r, process)
 						return pipe, nil, nil, nil
 					}
 					process.Stderr = os.Stderr
@@ -477,4 +460,27 @@ func (o *offlineOriginal) ReadOriginal(_ context.Context, _ core.WebsiteJob, slo
 		seen.Trace.Execution = seen.Trace.Message
 	}
 	return seen, slot, o.data, nil
+}
+
+func openTestSender(t *testing.T, ctx context.Context, sc core.Scope, account string, r core.Request, process *exec.Cmd) io.ReadWriteCloser {
+	t.Helper()
+	dir, e := os.MkdirTemp("", "send-")
+	check(t, e)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	ln, e := net.Listen("unix", filepath.Join(dir, "submit.sock"))
+	check(t, e)
+	defer ln.Close()
+	sender := desktopSender{scope: sc, account: account, controller: filepath.Join(dir, "control.sock"),
+		verification: "abcdefff-0000-4000-8000-000000000003", revision: "abcdefff-0000-4000-8000-000000000002"}
+	pipe, _, _, e := sender.open(ctx, r)
+	check(t, e)
+	t.Cleanup(func() { pipe.Close() })
+	conn, e := ln.Accept()
+	check(t, e)
+	t.Cleanup(func() { conn.Close() })
+	check(t, conn.SetDeadline(time.Now().Add(time.Minute)))
+	process.Stdin, process.Stdout, process.Stderr = conn, conn, os.Stderr
+	process.WaitDelay = 3 * time.Second
+	check(t, process.Start())
+	return pipe
 }

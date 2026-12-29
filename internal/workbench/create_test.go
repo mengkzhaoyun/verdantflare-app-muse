@@ -22,13 +22,23 @@ import (
 	"github.com/verdantflarehub/verdantflare-app-muse/internal/core"
 )
 
-func TestManagedCreate(t *testing.T) {
+func TestManagedCreate(t *testing.T) { testManagedCreate(t, false) }
+func TestManagedFrameCreate(t *testing.T) {
+	if os.Getenv("MUSE_BROWSER_TEST") != "1" || os.Getenv("MUSE_LOCAL_FIXTURES") == "" {
+		t.Skip("offline frame and browser required")
+	}
+	testManagedCreate(t, true)
+}
+func testManagedCreate(t *testing.T, withFrame bool) {
 	if os.Getenv("MUSE_DOMAIN_CHECKOUT") == "" || os.Getenv("MUSE_TEST_DEPS") == "" {
 		t.Skip("requires local MCP services and dependencies")
 	}
 	for _, media := range []core.Media{core.Image, core.Video} {
+		if withFrame && media != core.Video {
+			continue
+		}
 		t.Run(string(media), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
 			defer cancel()
 			work := t.TempDir()
 			db, err := core.Open(ctx, filepath.Join(work, "calls.db"))
@@ -42,10 +52,30 @@ func TestManagedCreate(t *testing.T) {
 				token = c.Video
 			}
 			proof := fmt.Sprintf("%x", sha256.Sum256([]byte(key())))
+			if withFrame {
+				proof = "2183e51b628725b7f9e177be0575704c03cf625a6a8002ade381f7bb1bb2bb66"
+			}
 			identity, _ := json.Marshal([]string{"muse-orders-v1", sc.Org, sc.User, sc.Project, proof})
 			account := fmt.Sprintf("muse_%x", sha256.Sum256(identity))
 			check(t, db.BindDesktopAccount(ctx, sc, proof))
 			check(t, db.SetGrant(ctx, sc.Org, account, media, true))
+			var parent core.ImageSource
+			if withFrame {
+				data, e := os.ReadFile(filepath.Join(os.Getenv("MUSE_LOCAL_FIXTURES"), "I5-iceland.webp"))
+				check(t, e)
+				digest := fmt.Sprintf("%x", sha256.Sum256(data))
+				check(t, db.SetGrant(ctx, sc.Org, account, core.Image, true))
+				r := core.Request{Scope: sc, Key: "image-source", DomainTask: "imgtask-1111111111114111", Account: account, Model: "muse-image-2", Media: core.Image, Operation: "generate", InputHash: digest}
+				_, e = db.Enqueue(ctx, r)
+				check(t, e)
+				base, e := db.Claim(ctx, r)
+				check(t, e)
+				bind := base.Binding(sc)
+				check(t, db.RecordReceipt(ctx, bind, "parent-job", ""))
+				check(t, db.Manifest(ctx, bind, "parent-job", []core.Original{{MIME: "image/webp", Size: int64(len(data)), SHA256: digest}}))
+				check(t, db.Deliver(ctx, bind, "parent-job", 0, data))
+				parent = core.ImageSource{ID: base.ID, SHA256: digest}
+			}
 			projectToken := key()
 			var projectCalls, denyAt atomic.Int32
 			project := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -66,8 +96,18 @@ func TestManagedCreate(t *testing.T) {
 				io.WriteString(w, "{}")
 			}))
 			defer project.Close()
+			var frameOrigin string
+			frameToken := key()
+			if withFrame {
+				var stopFrame func()
+				frameOrigin, stopFrame = startDomainReader(t, ctx, core.Image, t.TempDir(), account, frameToken, project.URL, projectToken, "frame", map[string]string{"call": parent.ID, "digest": parent.SHA256})
+				defer stopFrame()
+			}
 			run := func(ctx context.Context, mode string, cfg map[string]string, out any) error {
 				cfg["project_url"], cfg["project_token"] = project.URL, projectToken
+				if withFrame {
+					cfg["frame"], cfg["frame_token"] = frameOrigin, frameToken
+				}
 				raw, _ := json.Marshal(cfg)
 				cmd := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "testdata/create.py", string(media), work, mode)
 				cmd.Stdin = bytes.NewReader(raw)
@@ -85,7 +125,9 @@ func TestManagedCreate(t *testing.T) {
 			origin, stopReader := startDomainReader(t, ctx, media, work, account, readToken, project.URL, projectToken, "lookup")
 			defer stopReader()
 			bindings := map[core.Media]channel.TextReaderBinding{media: {Origin: origin, Token: readToken}}
-			lookup, err := channel.NewTextLookup(sc, account, bindings)
+			history, err := channel.NewTextLookup(sc, account, bindings)
+			check(t, err)
+			lookup, err := channel.NewSubmissionLookup(sc, account, bindings)
 			check(t, err)
 			bindings[media] = channel.TextReaderBinding{Origin: origin, Token: token}
 			wrong, err := channel.NewTextLookup(sc, account, bindings)
@@ -101,6 +143,26 @@ func TestManagedCreate(t *testing.T) {
 					t.Error("creation launched a browser")
 					return nil, nil, nil, core.ErrAccess
 				}}
+			var readerConfig []byte
+			var process *exec.Cmd
+			if withFrame {
+				host.Frame, err = channel.NewImageSourceLookup(sc, account, channel.TextReaderBinding{Origin: frameOrigin, Token: frameToken})
+				check(t, err)
+				host.Open = func(ctx context.Context, r core.Request) (io.ReadWriteCloser, []byte, []core.ReferenceData, error) {
+					if process != nil || r.Source == nil || *r.Source != parent {
+						return nil, nil, nil, core.ErrConflict
+					}
+					process = exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "../core/testdata/composer.py", "video", "stored", work, r.DomainTask, "recover")
+					process.Env = append(os.Environ(), "TEST_INPUT_READER="+string(readerConfig), "TEST_FRAME_CREATE=1", "MUSE_LOCAL_FIXTURES=")
+					return openTestSender(t, ctx, sc, account, r, process), nil, nil, nil
+				}
+				defer func() {
+					if process != nil && process.Process != nil && process.ProcessState == nil {
+						cancel()
+						process.Wait()
+					}
+				}()
+			}
 			q, err := channel.NewDesktopQueue(ctx, db, sc, proof, host)
 			check(t, err)
 			_, api, err := ManagedWithDesktop(db, sc, c, key(), key(), q)
@@ -139,12 +201,24 @@ func TestManagedCreate(t *testing.T) {
 			if task.Intent.Task != first || task.Intent.Key != "my-task" {
 				t.Fatal("wrong task")
 			}
+			if withFrame {
+				if task.Frame == nil || task.Frame.SHA256 != parent.SHA256 {
+					t.Fatal("unbound source")
+				}
+				if _, err = history(ctx, p, first); err == nil {
+					t.Fatal("frame downgraded to text")
+				}
+			}
 			inputToken := key()
 			inputURL, stopInput := startDomainReader(t, ctx, media, work, account, inputToken, project.URL, projectToken, "input")
 			defer stopInput()
-			input := func(credential, digest string, want int) {
+			input := func(credential, digest string, want int, frame ...string) {
 				t.Helper()
 				fields := []string{"input-v1", sc.Org, sc.User, sc.Project, string(media), account, first, task.Intent.Key, digest}
+				if len(frame) == 1 {
+					fields[0] = "frame-input-v1"
+					fields = append(fields, frame[0])
+				}
 				payload, _ := json.Marshal(fields)
 				req, e := http.NewRequestWithContext(ctx, "POST", inputURL+"/internal/muse/text-input", bytes.NewReader(payload))
 				check(t, e)
@@ -165,6 +239,28 @@ func TestManagedCreate(t *testing.T) {
 			input(token, task.Intent.Digest, 403)
 			input(readToken, task.Intent.Digest, 403)
 			input(inputToken, fmt.Sprintf("%064d", 0), 403)
+			if withFrame {
+				input(inputToken, task.Intent.Digest, 403)
+				input(inputToken, task.Intent.Digest, 403, fmt.Sprintf("%064d", 0))
+				denyAt.Store(projectCalls.Load() + 2)
+				input(inputToken, task.Intent.Digest, 403, parent.SHA256)
+				input(inputToken, task.Intent.Digest, 200, parent.SHA256)
+				readerConfig, err = json.Marshal(map[string]string{"origin": inputURL, "token": inputToken})
+				check(t, err)
+				denyAt.Store(projectCalls.Load() + 3)
+				if q.DispatchNext(ctx) != core.ErrAccess || process != nil {
+					t.Fatal("revoked frame dispatched")
+				}
+				denyAt.Store(0)
+				check(t, q.DispatchNext(ctx))
+				check(t, process.Wait())
+				call, e := db.ByKey(ctx, sc, task.Intent.Key)
+				check(t, e)
+				if call.State != core.Running || call.Job == "" || q.DispatchNext(ctx) != core.ErrBusy || posts.Load() != 1 {
+					t.Fatal("frame receipt or duplicate submission")
+				}
+				return
+			}
 			denyAt.Store(projectCalls.Load() + 2)
 			input(inputToken, task.Intent.Digest, 403)
 			input(inputToken, task.Intent.Digest, 200)
@@ -190,7 +286,7 @@ func TestManagedCreate(t *testing.T) {
 	}
 }
 
-func startDomainReader(t *testing.T, ctx context.Context, media core.Media, work, account, readToken, projectURL, projectToken, mode string) (string, func()) {
+func startDomainReader(t *testing.T, ctx context.Context, media core.Media, work, account, readToken, projectURL, projectToken, mode string, seed ...map[string]string) (string, func()) {
 	t.Helper()
 	reader := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "testdata/create.py", string(media), work, mode)
 	reader.Stderr = os.Stderr
@@ -205,7 +301,11 @@ func startDomainReader(t *testing.T, ctx context.Context, media core.Media, work
 			t.Error("reader failed", e)
 		}
 	}
-	check(t, json.NewEncoder(in).Encode(map[string]string{"account": account, "token": readToken, "project_url": projectURL, "project_token": projectToken}))
+	cfg := map[string]string{"account": account, "token": readToken, "project_url": projectURL, "project_token": projectToken}
+	if len(seed) == 1 {
+		cfg["call"], cfg["digest"] = seed[0]["call"], seed[0]["digest"]
+	}
+	check(t, json.NewEncoder(in).Encode(cfg))
 	lines := bufio.NewScanner(out)
 	if !lines.Scan() {
 		closeReader()

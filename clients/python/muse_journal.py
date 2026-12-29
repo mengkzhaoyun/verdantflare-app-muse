@@ -70,6 +70,65 @@ class IntentReader:
             raise ProjectMismatch("conflicting_original_intent")
         return loaded
 
+    def select_frame(self, image_store, *, scope, account, artifact_id, read_result):
+        """Resolve a fixed version only within the authenticated Image installation."""
+        if not isinstance(artifact_id, str) or not artifact_id.startswith("vfa1_"):
+            raise ProjectMismatch("invalid_registered_frame")
+        uri = Path(self.path).absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            rows = db.execute("""SELECT r.task,o.slot,o.digest FROM muse_project_receipts r
+                JOIN muse_project_results o USING(call_id)
+                JOIN muse_uploads u ON u.call_id=r.call_id AND u.slot=o.slot
+                WHERE r.org=? AND r.account=? AND r.media='image' AND r.state='succeeded'
+                AND u.version=? AND u.ref IS NOT NULL LIMIT 2""",
+                (scope.organization_id, account, artifact_id.removeprefix("vfa1_"))).fetchall()
+        if len(rows) != 1:
+            raise ProjectMismatch("wrong_input_version")
+        task, slot, digest = rows[0]
+        frame = RegisteredFrame(task, slot, artifact_id, digest)
+        source = self.resolve_frame(image_store, scope=scope, account=account, frame=frame, read_result=read_result)
+        return frame, source
+
+    def resolve_frame(self, image_store, *, scope, account, frame, read_result):
+        """Image host only. read_result enforces current project, owner and rating."""
+        if not isinstance(frame, RegisteredFrame):
+            raise ProjectMismatch("invalid_registered_frame")
+        loaded = self.load(image_store, media="image", scope=scope, account=account, task=frame.image_task)
+        fresh = read_result(frame.image_task, frame.slot)
+        if RegisteredFrame.from_result(fresh, scope, frame.image_task, frame.slot) != frame:
+            raise ProjectMismatch("wrong_input_version")
+        uri = Path(self.path).absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            row = db.execute("""SELECT r.call_id, o.digest, u.version, u.ref, u.artifact
+                FROM muse_project_intents i JOIN muse_project_receipts r USING(org,media,task)
+                JOIN muse_project_results o ON o.call_id=r.call_id
+                JOIN muse_uploads u ON u.call_id=r.call_id AND u.slot=o.slot
+                WHERE i.org=? AND i.media='image' AND i.task=? AND i.binding=? AND r.account=?
+                AND r.state='succeeded' AND o.slot=?""",
+                (scope.organization_id, frame.image_task, self._encode(loaded), account, frame.slot)).fetchone()
+        if (not row or not row[3] or not row[4] or row[1] != frame.sha256
+                or row[2] != frame.artifact_id.removeprefix("vfa1_")):
+            raise ProjectMismatch("wrong_input_version")
+        try:
+            ref = json.loads(row[3])
+        except (TypeError, ValueError):
+            raise ProjectMismatch("wrong_input_version") from None
+        if (not isinstance(ref, dict) or ref.get("version_id") != row[2]
+                or ref.get("artifact_id") != row[4]):
+            raise ProjectMismatch("wrong_input_version")
+        self._recheck(image_store, loaded)
+        return dict(id=row[0], slot=frame.slot, sha256=row[1])
+
+    def _recheck(self, store, loaded):
+        # A domain task may change ownership while a channel call is in flight.
+        # Re-read outside journal transactions to avoid cross-store lock ordering.
+        binding = loaded.binding()
+        intent = binding["intent"]
+        current = self.load(store, media=loaded.media, scope=loaded.scope,
+                            account=intent["channel_account_id"], task=intent["domain_task_id"])
+        if current.binding() != binding:
+            raise ProjectMismatch("conflicting_original_intent")
+
 
 class ProjectJournal(IntentReader):
     """Use a durable private file outside the channel and domain task databases."""
@@ -194,35 +253,6 @@ class ProjectJournal(IntentReader):
 
         store.sync_muse_history(task, project)
 
-    def resolve_frame(self, image_store, *, scope, account, frame, read_result):
-        """Image host only. read_result enforces current project, owner and rating."""
-        if not isinstance(frame, RegisteredFrame):
-            raise ProjectMismatch("invalid_registered_frame")
-        loaded = self.load(image_store, media="image", scope=scope, account=account, task=frame.image_task)
-        fresh = read_result(frame.image_task, frame.slot)
-        if RegisteredFrame.from_result(fresh, scope, frame.image_task, frame.slot) != frame:
-            raise ProjectMismatch("wrong_input_version")
-        with closing(sqlite3.connect(self.path)) as db:
-            row = db.execute("""SELECT r.call_id, o.digest, u.version, u.ref, u.artifact
-                FROM muse_project_intents i JOIN muse_project_receipts r USING(org,media,task)
-                JOIN muse_project_results o ON o.call_id=r.call_id
-                JOIN muse_uploads u ON u.call_id=r.call_id AND u.slot=o.slot
-                WHERE i.org=? AND i.media='image' AND i.task=? AND i.binding=? AND r.account=?
-                AND r.state='succeeded' AND o.slot=?""",
-                (scope.organization_id, frame.image_task, self._encode(loaded), account, frame.slot)).fetchone()
-        if (not row or not row[3] or not row[4] or row[1] != frame.sha256
-                or row[2] != frame.artifact_id.removeprefix("vfa1_")):
-            raise ProjectMismatch("wrong_input_version")
-        try:
-            ref = json.loads(row[3])
-        except (TypeError, ValueError):
-            raise ProjectMismatch("wrong_input_version") from None
-        if (not isinstance(ref, dict) or ref.get("version_id") != row[2]
-                or ref.get("artifact_id") != row[4]):
-            raise ProjectMismatch("wrong_input_version")
-        self._recheck(image_store, loaded)
-        return dict(id=row[0], slot=frame.slot, sha256=row[1])
-
     def _registered(self, call, image):
         table = "muse_image_info" if image else "muse_video_info"
         with closing(sqlite3.connect(self.path)) as db:
@@ -264,16 +294,6 @@ class ProjectJournal(IntentReader):
                 (org,media,task,call_id,job,state,reason) VALUES(?,?,?,?,?,?,?)""",
                        (*key, submitted["call_id"], submitted.get("provider_job_id"),
                         submitted["state"], submitted["reason_code"]))
-
-    def _recheck(self, store, loaded):
-        # A domain task may change ownership while a channel call is in flight.
-        # Re-read outside journal transactions to avoid cross-store lock ordering.
-        binding = loaded.binding()
-        intent = binding["intent"]
-        current = self.load(store, media=loaded.media, scope=loaded.scope,
-                            account=intent["channel_account_id"], task=intent["domain_task_id"])
-        if current.binding() != binding:
-            raise ProjectMismatch("conflicting_original_intent")
 
     def _verified(self, store, orders, loaded):
         receipt = orders.recover(**loaded.arguments())

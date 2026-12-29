@@ -1,5 +1,6 @@
 """Private browser input reader. Only the installation supplies addresses and secrets."""
 from hashlib import sha256
+from types import SimpleNamespace
 from http.client import HTTPConnection, HTTPSConnection
 import json
 import re
@@ -16,6 +17,10 @@ class _TextTask:
     def __init__(self, media, scope, intent, params):
         self.media = media
         self._binding = dict(media=media, scope=scope, intent=intent, kind="text", purpose=self.purpose)
+        if "image_output" in params:
+            self.frame = SimpleNamespace(**params["image_output"])
+            self.purpose = "first_frame"
+            self._binding.update(kind="task_output", purpose=self.purpose, frame=dict(params["image_output"]))
         self._params = params
 
     def binding(self):
@@ -45,12 +50,17 @@ def text_loader(*, organization, user, project, account, media, origin, token):
     scope = dict(organization_id=organization, user_id=user, project_id=project)
     bound = media, account
 
-    def load(*, media, account, task_id, key, digest):
+    def load(*, media, account, task_id, key, digest, frame_digest=None):
         try:
             if (bound != (media, account) or not valid(task_id) or not valid(key)
                     or not re.fullmatch("[a-f0-9]{64}", digest)):
                 raise ValueError
             identity = ["input-v1", organization, user, project, media, account, task_id, key, digest]
+            if frame_digest is not None:
+                if media != "video" or not re.fullmatch("[0-9a-f]{64}", frame_digest):
+                    raise ValueError
+                identity[0] = "frame-input-v1"
+                identity.append(frame_digest)
             conn = connect(endpoint.hostname, port, timeout=5)
             try:
                 conn.request("POST", "/internal/muse/text-input", json.dumps(identity).encode("ascii"),
@@ -70,6 +80,16 @@ def text_loader(*, organization, user, project, account, media, origin, token):
             allowed = {"model", selector, "project_id", "prompt", "aspect_ratio"}
             if media == "video":
                 allowed.add("duration_seconds")
+            if frame_digest is not None:
+                frame = params["image_output"]
+                allowed.update(("artifact_id", "image_output"))
+                if (not isinstance(frame, dict) or set(frame) != {"artifact_id", "image_task", "slot", "sha256"}
+                        or frame["artifact_id"] != params["artifact_id"] or frame["sha256"] != frame_digest
+                        or type(frame["slot"]) is not int or not 0 <= frame["slot"] < 2**63
+                        or not re.fullmatch(r"imgtask-[0-9a-f]{16}", frame["image_task"])
+                        or not re.fullmatch(r"vfa1_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+                                            frame["artifact_id"])):
+                    raise ValueError
             if (echo != identity or not isinstance(params, dict) or set(params) - allowed
                     or params.get("model") != model or params.get("project_id") != project
                     or params.get(selector) != "muse"):

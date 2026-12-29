@@ -84,7 +84,7 @@ def dispatch_managed(journal, store, *, origin, token, media, scope, account, ta
 class ManagedTextHost:
     """One installation binding. Only the MCP process can supply the policy."""
 
-    def __init__(self, journal, *, scope, media, origin, token, account, allowed):
+    def __init__(self, journal, *, scope, media, origin, token, account, allowed, select_frame=None):
         from muse_task import TextScope
         if not isinstance(scope, TextScope) or media not in ("image", "video"):
             raise ProjectMismatch("invalid_muse_binding")
@@ -92,11 +92,14 @@ class ManagedTextHost:
         if not callable(allowed):
             raise ProjectMismatch("invalid_muse_binding")
         self.scope, self.media, self.account = scope, media, Orders._id(account)
+        if select_frame is not None and (media != "video" or not callable(select_frame)):
+            raise ProjectMismatch("invalid_frame_reader")
+        self.select_frame = select_frame
         self.journal, self.allowed = journal, allowed
         self.origin, self.token = origin, token
 
     def create(self, media, arguments, store, authorize):
-        """Admit one explicit text task. Do not coerce edits, references or extra options."""
+        """Admit text or one explicitly selected and independently verified Image output."""
         from contextlib import nullcontext
         scope = self.scope
         image = media == "image"
@@ -104,6 +107,8 @@ class ManagedTextHost:
         fields = {"project_id", "prompt", "model", selector, "idempotency_key", "aspect_ratio"}
         if not image:
             fields.add("duration_seconds")
+            if self.select_frame:
+                fields.add("references")
         params = dict(arguments)
         if (media != self.media or params.keys() - fields or params.get(selector) != "muse"
                 or params.get("project_id") != scope.project_id
@@ -123,12 +128,34 @@ class ManagedTextHost:
                 or not re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*", params["aspect_ratio"])):
             raise ProjectMismatch("invalid_aspect_ratio")
         owner = dict(organization_id=scope.organization_id, user_id=scope.user_id)
+        def owner_allowed():
+            actor = authorize(scope.project_id)
+            return isinstance(actor, dict) and all(actor.get(k) == v for k, v in owner.items())
+
+        frame = None
+        if "references" in params:
+            from dataclasses import asdict
+            from muse_task import RegisteredFrame
+            refs = params.pop("references")
+            items = refs.get("images") if isinstance(refs, dict) else None
+            if (not isinstance(items, list) or len(items) != 1 or set(refs) != {"images"}
+                    or not isinstance(items[0], dict) or set(items[0]) != {"artifact_id", "purpose"}
+                    or items[0]["purpose"] != "first_frame" or not owner_allowed()):
+                raise ProjectMismatch("invalid_registered_frame")
+            version = items[0]["artifact_id"]
+            if not isinstance(version, str) or not re.fullmatch(
+                    r"vfa1_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", version):
+                raise ProjectMismatch("invalid_registered_frame")
+            frame = self.select_frame(scope, self.account, version)
+            if not isinstance(frame, RegisteredFrame) or frame.artifact_id != version:
+                raise ProjectMismatch("wrong_input_version")
+            params.update(artifact_id=version, image_output=asdict(frame))
         args = dict(key=key, account=self.account, model=model, operation="generate", parameters=params)
         digest = Orders._intent(task="pending", **args)["input_sha256"]
 
         def permitted():
-            actor = authorize(scope.project_id)
-            return (isinstance(actor, dict) and all(actor.get(k) == v for k, v in owner.items())
+            return (owner_allowed()
+                    and (frame is None or self.select_frame(scope, self.account, frame.artifact_id) == frame)
                     and self.allowed(scope, media, self.account, key, model, digest) is True)
 
         if not permitted():

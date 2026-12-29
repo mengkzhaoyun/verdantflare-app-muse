@@ -1,6 +1,7 @@
 """Private per-domain installation. Never attach the reader to public MCP routes."""
 from contextlib import closing
 import os
+import json
 from pathlib import Path
 import sqlite3
 import ssl
@@ -8,10 +9,10 @@ import ssl
 import httpx
 
 from muse_journal import IntentReader, ProjectJournal
-from muse_lookup import TextIntentReader, TextInputReader
+from muse_lookup import TextIntentReader, TextInputReader, ImageFrameReader
 from muse_managed import ManagedTextHost, _binding
 from muse_orders import Orders
-from muse_task import TextScope
+from muse_task import TextScope, RegisteredFrame
 
 
 def _config(media, role):
@@ -25,7 +26,7 @@ def _config(media, role):
     credentials = [domain + "_PROJECT_SERVICE_TOKEN", "MUSE_MANAGEMENT_TOKEN"]
     for other in ("IMAGE", "VIDEO"):
         credentials.extend("MUSE_" + other + "_" + name
-                           for name in ("TOKEN", "LOOKUP_TOKEN", "BUDGET_TOKEN", "INPUT_TOKEN"))
+                           for name in ("TOKEN", "LOOKUP_TOKEN", "BUDGET_TOKEN", "INPUT_TOKEN", "FRAME_TOKEN"))
     if (not token or any(token == env.get(k) for k in credentials if k != key)
             or not env.get(domain + "_PROJECT_SERVICE_TOKEN")
             or not env.get(domain + "_PROJECT_SERVICE_URL")):
@@ -37,7 +38,7 @@ def _config(media, role):
     return path, scope, Orders._id(env.get("MUSE_ACCOUNT")), token
 
 
-def text_host(media, *, allowed):
+def text_host(media, *, allowed, select_frame=None):
     """The MCP supplies its own execution decision. No decision comes from the environment."""
     path, scope, account, token = _config(media, "TOKEN")
     origin = os.environ.get("MUSE_ORIGIN")
@@ -45,7 +46,7 @@ def text_host(media, *, allowed):
     if not callable(allowed):
         raise ValueError("invalid_muse_policy")
     return ManagedTextHost(ProjectJournal(path), origin=origin, media=media,
-                           token=token, scope=scope, account=account, allowed=allowed)
+                           token=token, scope=scope, account=account, allowed=allowed, select_frame=select_frame)
 
 
 class _ImageReader:
@@ -64,8 +65,9 @@ class _ImageReader:
             return TaskRecord.from_row(row)
 
 
-def _reader(media, *, submission=False):
-    path, scope, account, token = _config(media, "INPUT_TOKEN" if submission else "LOOKUP_TOKEN")
+def _reader(media, *, submission=False, frame=False):
+    role = "FRAME_TOKEN" if frame else ("INPUT_TOKEN" if submission else "LOOKUP_TOKEN")
+    path, scope, account, token = _config(media, role)
     if media == "image":
         from src.channel_authority import authorize, create_client
         from src.tasks import TaskStore
@@ -103,6 +105,22 @@ def _reader(media, *, submission=False):
         with create_client() as client:
             return authorize(client, sc.project_id, authority=owner, require_write=True) == owner
 
+    if frame:
+        from src.content_rating import ContentRatingStore
+        from src.order_view import registered_result
+        images = TaskStore.from_environment()
+        ratings = ContentRatingStore(images.db_path, domain="image")
+        actor = dict(organization_id=scope.organization_id, user_id=scope.user_id)
+
+        def result(task, slot):
+            row = store.get(task)
+            if row.status != "completed" or row.phase != "muse_registered" or row.engine != "muse":
+                raise ValueError("unregistered_image")
+            return registered_result(row, images, ratings, actor, original=False, index=slot)
+
+        return ImageFrameReader(IntentReader(path), store, scope=scope, media=media, account=account,
+                                token=token, authorized=authorized, read_result=result)
+
     reader = TextInputReader if submission else TextIntentReader
     return reader(IntentReader(path), store, scope=scope, media=media, account=account,
                   token=token, authorized=authorized)
@@ -122,3 +140,38 @@ def image_input_reader():
 
 def video_input_reader():
     return _reader("video", submission=True)
+
+
+def image_frame_reader():
+    return _reader("image", frame=True)
+
+
+def frame_selector(origin, token):
+    """Video installation callback. Require Image to resolve the exact selected version."""
+    def select(scope, account, artifact_id):
+        url, headers = _binding(origin, token, "video", scope)
+        fields = ["image-frame-v1", scope.organization_id, scope.user_id, scope.project_id,
+                  "image", Orders._id(account), Orders._id(artifact_id)]
+        with httpx.Client(base_url=url, headers=headers, follow_redirects=False, trust_env=False,
+                          timeout=10) as client:
+            with client.stream("POST", ImageFrameReader.path, json=fields) as res:
+                if (res.status_code != 200 or res.headers.get("content-type") != "application/json"
+                        or res.headers.get("cache-control") != "no-store" or "content-encoding" in res.headers):
+                    raise ValueError("frame_unavailable")
+                data = bytearray()
+                for chunk in res.iter_raw():
+                    if len(data) + len(chunk) > 4096:
+                        raise ValueError("invalid_frame_response")
+                    data.extend(chunk)
+        response = json.loads(data)
+        if not isinstance(response, list) or len(response) != 3 or not isinstance(response[2], str):
+            raise ValueError("invalid_frame_response")
+        echo, values, call = response
+        Orders._id(call)
+        if (echo != fields or not isinstance(values, list) or len(values) != 4
+                or not all(isinstance(value, str) for value in values)
+                or values[2] != artifact_id or str(int(values[1])) != values[1]):
+            raise ValueError("wrong_input_version")
+        return RegisteredFrame(values[0], int(values[1]), values[2], values[3])
+
+    return select

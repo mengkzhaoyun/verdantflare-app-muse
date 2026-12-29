@@ -25,7 +25,9 @@ class TextIntentReader:
 
     def _read(self, raw):
         identity = json.loads(raw.decode("utf-8"))
-        if not isinstance(identity, list) or len(identity) != 7 or identity[:-1] != self.prefix:
+        video = (self.media == "video" and isinstance(identity, list)
+                 and identity[:6] == ["video-v1", *self.prefix[1:]])
+        if not isinstance(identity, list) or len(identity) != 7 or (not video and identity[:-1] != self.prefix):
             raise ValueError
         task = Orders._id(identity[-1])
         if self.authorized(self.scope, self.media, self.account, task) is not True:
@@ -33,10 +35,18 @@ class TextIntentReader:
         row = self.journal.load(self.store, media=self.media, scope=self.scope,
                                 account=self.account, task=task)
         binding = row.binding()
-        if (binding["kind"] != "text" or binding["purpose"] != "generate"
-                or self.authorized(self.scope, self.media, self.account, task) is not True):
+        response = [identity, binding["intent"]]
+        if video and binding["kind"] == "task_output" and binding["purpose"] == "first_frame":
+            frame = row.frame
+            response.append([frame.image_task, str(frame.slot), frame.artifact_id, frame.sha256])
+        elif binding["kind"] == "text" and binding["purpose"] == "generate":
+            if video:
+                response.append([])
+        else:
             raise ValueError
-        return json.dumps([identity, binding["intent"]], separators=(",", ":")).encode("ascii")
+        if self.authorized(self.scope, self.media, self.account, task) is not True:
+            raise ValueError
+        return json.dumps(response, separators=(",", ":")).encode("ascii")
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -78,9 +88,13 @@ class TextInputReader(TextIntentReader):
 
     def _read(self, raw):
         identity = json.loads(raw.decode("utf-8"))
-        if not isinstance(identity, list) or len(identity) != 9 or identity[:6] != self.prefix:
+        if not isinstance(identity, list):
             raise ValueError
-        task, key, digest = identity[6:]
+        frame = (self.media == "video" and len(identity) == 10
+                 and identity[:6] == ["frame-input-v1", *self.prefix[1:]])
+        if not frame and (len(identity) != 9 or identity[:6] != self.prefix):
+            raise ValueError
+        task, key, digest = identity[6:9]
         Orders._id(task)
         Orders._id(key)
         if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
@@ -93,7 +107,9 @@ class TextInputReader(TextIntentReader):
         expected = dict(schema_version=1, domain_task_id=task, idempotency_key=key,
                         channel_account_id=self.account, model_id="muse-" + self.media + "-2",
                         operation="generate", input_sha256=digest)
-        if binding["kind"] != "text" or binding["purpose"] != "generate" or binding["intent"] != expected:
+        kind, purpose = ("task_output", "first_frame") if frame else ("text", "generate")
+        if (binding["kind"] != kind or binding["purpose"] != purpose or binding["intent"] != expected
+                or (frame and (not row.frame or row.frame.sha256 != identity[-1]))):
             raise ValueError
         self.journal.require_submission(row)
         if self.authorized(self.scope, self.media, self.account, task) is not True:
@@ -108,3 +124,33 @@ class TextInputReader(TextIntentReader):
         if len(body) > 65536:
             raise ValueError
         return body
+
+
+class ImageFrameReader(TextIntentReader):
+    """Image-only selection by immutable output version. Never return media or prompts."""
+    path = "/internal/muse/image-frame"
+    version = "image-frame-v1"
+
+    def __init__(self, *args, read_result, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.media != "image" or not callable(read_result):
+            raise ValueError("invalid_frame_reader")
+        self.read_result = read_result
+
+    def _read(self, raw):
+        fields = json.loads(raw.decode("utf-8"))
+        if not isinstance(fields, list) or len(fields) != 7 or fields[:-1] != self.prefix:
+            raise ValueError
+
+        def read(task, slot):
+            if self.authorized(self.scope, "image", self.account, task) is not True:
+                raise ValueError
+            result = self.read_result(task, slot)
+            if self.authorized(self.scope, "image", self.account, task) is not True:
+                raise ValueError
+            return result
+
+        frame, source = self.journal.select_frame(self.store, scope=self.scope, account=self.account,
+                                                  artifact_id=fields[-1], read_result=read)
+        return json.dumps([fields, [frame.image_task, str(frame.slot), frame.artifact_id, frame.sha256],
+                           Orders._id(source["id"])], separators=(",", ":")).encode("ascii")

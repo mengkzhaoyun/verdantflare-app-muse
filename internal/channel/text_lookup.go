@@ -26,6 +26,16 @@ var lookupDigest = regexp.MustCompile("^[a-f0-9]{64}$")
 // NewTextLookup supplies DesktopHost.Lookup. No credential or endpoint is
 // selected by the prompt, task record or caller. A single domain may be enabled.
 func NewTextLookup(sc core.Scope, account string, bindings map[core.Media]TextReaderBinding) (func(context.Context, Principal, string) (ProjectTask, error), error) {
+	return newLookup(sc, account, bindings, false)
+}
+
+// NewSubmissionLookup preserves the fixed Image output for Video admission.
+// Text-only recovery still uses NewTextLookup and cannot receive frame tasks.
+func NewSubmissionLookup(sc core.Scope, account string, bindings map[core.Media]TextReaderBinding) (func(context.Context, Principal, string) (ProjectTask, error), error) {
+	return newLookup(sc, account, bindings, true)
+}
+
+func newLookup(sc core.Scope, account string, bindings map[core.Media]TextReaderBinding, frames bool) (func(context.Context, Principal, string) (ProjectTask, error), error) {
 	for _, v := range []string{sc.Org, sc.User, sc.Project, account} {
 		if !lookupID.MatchString(v) {
 			return nil, core.ErrInvalid
@@ -33,15 +43,8 @@ func NewTextLookup(sc core.Scope, account string, bindings map[core.Media]TextRe
 	}
 	fixed := make(map[core.Media]TextReaderBinding)
 	for media, b := range bindings {
-		u, err := url.Parse(b.Origin)
-		if (media != core.Image && media != core.Video) || err != nil || !lookupOrigin.MatchString(b.Origin) || !lookupToken.MatchString(b.Token) {
+		if !validReader(media, b) {
 			return nil, core.ErrInvalid
-		}
-		if port := u.Port(); port != "" {
-			n, e := strconv.Atoi(port)
-			if e != nil || n > 65535 {
-				return nil, core.ErrInvalid
-			}
 		}
 		for _, other := range fixed {
 			if b.Token == other.Token {
@@ -53,7 +56,7 @@ func NewTextLookup(sc core.Scope, account string, bindings map[core.Media]TextRe
 	if len(fixed) == 0 {
 		return nil, core.ErrInvalid
 	}
-	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableCompression: true, MaxResponseHeaderBytes: 8192, IdleConnTimeout: 30 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := privateClient()
 	return func(ctx context.Context, p Principal, id string) (ProjectTask, error) {
 		var task ProjectTask
 		b, ok := fixed[p.Media]
@@ -61,26 +64,14 @@ func NewTextLookup(sc core.Scope, account string, bindings map[core.Media]TextRe
 			return task, core.ErrAccess
 		}
 		fields := []string{"text-v1", sc.Org, sc.User, sc.Project, string(p.Media), account, id}
-		data, _ := json.Marshal(fields)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.Origin+"/internal/muse/text-intent", bytes.NewReader(data))
+		width := 2
+		if frames && p.Media == core.Video {
+			fields[0] = "video-v1"
+			width = 3
+		}
+		pair, err := readIdentity(ctx, client, b, "/internal/muse/text-intent", fields, width)
 		if err != nil {
-			return task, core.ErrInvalid
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+b.Token)
-		response, err := client.Do(req)
-		if err != nil {
-			return task, core.ErrAccess
-		}
-		defer response.Body.Close()
-		if response.StatusCode != 200 || !slices.Equal(response.Header.Values("Content-Type"), []string{"application/json"}) || len(response.Header.Values("Content-Encoding")) != 0 {
-			return task, core.ErrAccess
-		}
-		raw, err := io.ReadAll(io.LimitReader(response.Body, 8193))
-		var pair []json.RawMessage
-		var echo []string
-		if err != nil || len(raw) > 8192 || json.Unmarshal(raw, &pair) != nil || len(pair) != 2 || json.Unmarshal(pair[0], &echo) != nil || !slices.Equal(echo, fields) {
-			return task, core.ErrInvalid
+			return task, err
 		}
 		in, err := decode(bytes.NewReader(pair[1]))
 		if err != nil || in.Task != id || in.Account != account || in.Operation != "generate" || in.Model != "muse-"+string(p.Media)+"-2" || !lookupID.MatchString(in.Key) || !lookupDigest.MatchString(in.Digest) {
@@ -88,6 +79,89 @@ func NewTextLookup(sc core.Scope, account string, bindings map[core.Media]TextRe
 		}
 		task.Scope.Org, task.Scope.User, task.Scope.Project = sc.Org, sc.User, sc.Project
 		task.Media, task.Kind, task.Purpose, task.Intent = p.Media, "text", "generate", in
+		if width == 3 {
+			var values []string
+			if json.Unmarshal(pair[2], &values) != nil || values == nil || (len(values) != 0 && len(values) != 4) {
+				return ProjectTask{}, core.ErrInvalid
+			}
+			if len(values) == 4 {
+				slot, e := strconv.Atoi(values[1])
+				if e != nil || slot < 0 || strconv.Itoa(slot) != values[1] || !frameTask.MatchString(values[0]) || !frameVersion.MatchString(values[2]) || !lookupDigest.MatchString(values[3]) {
+					return ProjectTask{}, core.ErrInvalid
+				}
+				task.Kind, task.Purpose = "task_output", "first_frame"
+				task.Frame = &RegisteredFrame{ImageTask: values[0], Slot: slot, Artifact: values[2], SHA256: values[3]}
+			}
+		}
 		return task, nil
+	}, nil
+}
+
+func validReader(media core.Media, b TextReaderBinding) bool {
+	u, err := url.Parse(b.Origin)
+	if (media != core.Image && media != core.Video) || err != nil || !lookupOrigin.MatchString(b.Origin) || !lookupToken.MatchString(b.Token) {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, e := strconv.Atoi(port)
+		if e != nil || n > 65535 {
+			return false
+		}
+	}
+	return true
+}
+
+func privateClient() *http.Client {
+	return &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableCompression: true, MaxResponseHeaderBytes: 8192, IdleConnTimeout: 30 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+func readIdentity(ctx context.Context, client *http.Client, b TextReaderBinding, path string, fields []string, width int) ([]json.RawMessage, error) {
+	data, _ := json.Marshal(fields)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.Origin+path, bytes.NewReader(data))
+	if err != nil {
+		return nil, core.ErrInvalid
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+b.Token)
+	response, err := client.Do(req)
+	if err != nil {
+		return nil, core.ErrAccess
+	}
+	defer response.Body.Close()
+	if response.StatusCode != 200 || !slices.Equal(response.Header.Values("Content-Type"), []string{"application/json"}) || len(response.Header.Values("Content-Encoding")) != 0 {
+		return nil, core.ErrAccess
+	}
+	raw, err := io.ReadAll(io.LimitReader(response.Body, 8193))
+	var pair []json.RawMessage
+	var echo []string
+	if err != nil || len(raw) > 8192 || json.Unmarshal(raw, &pair) != nil || len(pair) != width || json.Unmarshal(pair[0], &echo) != nil || !slices.Equal(echo, fields) {
+		return nil, core.ErrInvalid
+	}
+	return pair, nil
+}
+
+// NewImageSourceLookup checks the Video selection against an independently
+// authorized Image registration. Only Image supplies the parent order ID.
+func NewImageSourceLookup(sc core.Scope, account string, b TextReaderBinding) (func(context.Context, core.Scope, string, RegisteredFrame) (core.ImageSource, error), error) {
+	if !validReader(core.Image, b) || !lookupID.MatchString(account) || !lookupID.MatchString(sc.Org) || !lookupID.MatchString(sc.User) || !lookupID.MatchString(sc.Project) {
+		return nil, core.ErrInvalid
+	}
+	client := privateClient()
+	return func(ctx context.Context, scope core.Scope, bound string, frame RegisteredFrame) (core.ImageSource, error) {
+		if scope != sc || bound != account || !frameTask.MatchString(frame.ImageTask) || !frameVersion.MatchString(frame.Artifact) || !lookupDigest.MatchString(frame.SHA256) || frame.Slot < 0 {
+			return core.ImageSource{}, core.ErrAccess
+		}
+		fields := []string{"image-frame-v1", sc.Org, sc.User, sc.Project, "image", account, frame.Artifact}
+		row, err := readIdentity(ctx, client, b, "/internal/muse/image-frame", fields, 3)
+		if err != nil {
+			return core.ImageSource{}, err
+		}
+		var values []string
+		var id string
+		expected := []string{frame.ImageTask, strconv.Itoa(frame.Slot), frame.Artifact, frame.SHA256}
+		if json.Unmarshal(row[1], &values) != nil || !slices.Equal(values, expected) || json.Unmarshal(row[2], &id) != nil || !lookupID.MatchString(id) {
+			return core.ImageSource{}, core.ErrConflict
+		}
+		return core.ImageSource{ID: id, Slot: frame.Slot, SHA256: frame.SHA256}, nil
 	}, nil
 }

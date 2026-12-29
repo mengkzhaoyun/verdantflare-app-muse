@@ -87,6 +87,8 @@ def run(pw, root, media):
         store, journal, scope_obj = stores(media, Path(sys.argv[3]))
         first = "请生成一张图片。画面比例 16:9。" if media == "image" else "请生成一段视频。画面比例 16:9。时长 5 秒。"
         payload["message"] = first + "\n冰岛湖面，薄雾随风飘动。"
+        if os.getenv("TEST_FRAME_CREATE"):
+            payload["message"] = "请以第一张附件图片为首帧生成一段视频。画面比例 16:9。时长 5 秒。\nprivate lake"
         with patch.object(Viewer, "launch", launch):
             if recovering:
                 from muse_dispatch import serve_submission

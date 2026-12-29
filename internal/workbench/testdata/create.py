@@ -29,11 +29,62 @@ os.environ[domain + "_ARTIFACT_ROOT"] = work
 os.environ[domain + "_PROJECT_SERVICE_URL"] = cfg["project_url"]
 os.environ[domain + "_PROJECT_SERVICE_TOKEN"] = cfg["project_token"]
 os.environ[prefix + "JOURNAL"] = str(Path(work) / "journal.db")
-if mode in ("lookup", "input"):
+if mode in ("lookup", "input", "frame"):
     import socket
     import uvicorn
 
-    if mode == "input":
+    if mode == "frame":
+        import sqlite3
+        from contextlib import closing
+        from unittest.mock import patch
+        from uuid import UUID
+        from src.tasks import TaskStore, TaskNotFound
+        from muse_journal import ProjectJournal
+        from muse_task import TextScope
+        from muse_orders import Orders
+        import src.order_media
+
+        os.environ[prefix+"FRAME_TOKEN"] = cfg["token"]
+        store = TaskStore.from_environment()
+        owner = dict(user_id="owner", organization_id="org")
+        params = dict(model="muse-image-2", engine="muse", project_id="project", prompt="source image")
+        with patch("src.tasks.uuid.uuid4", return_value=UUID("11111111-1111-4111-8111-111111111111")):
+            task = store.create("project", "image-source", "muse", dict(params, channel_authority=owner),
+                                params["model"]).task_id
+        expected = Orders._intent(task=task, account=cfg["account"], key="image-source",
+                                  operation="generate", model=params["model"], parameters=params)
+        journal = ProjectJournal(os.environ[prefix+"JOURNAL"])
+        journal.prepare(store, scope=TextScope("org","owner","project"), media="image",
+                        account=cfg["account"], expected=expected)
+        ref = dict(version_id="11111111-1111-7111-8111-111111111111", artifact_id="image-artifact")
+        outputs = [dict(content_ref=ref, sha256=cfg["digest"], write_id="write", upload_id="upload",
+                        info=dict(width=2048, height=1152, mime="image/webp", size=961028,
+                                  orientation=1, aspect_ratio="16:9", output_count=1))]
+        store.sync_muse_history(task, lambda _: ("completed", "muse_registered", outputs))
+        with closing(sqlite3.connect(journal.path)) as db, db:
+            db.execute("INSERT INTO muse_project_receipts VALUES(?,?,?,?,?,?,?,?)",
+                       ("org","image",task,cfg["call"],cfg["account"],"parent-job","succeeded",""))
+            db.execute("INSERT INTO muse_project_results VALUES(?,?,?)", (cfg["call"],0,cfg["digest"]))
+            db.execute("""INSERT INTO muse_uploads(call_id,slot,write_id,upload,artifact,version,ref)
+                          VALUES(?,?,?,?,?,?,?)""", (cfg["call"],0,"write","upload",ref["artifact_id"],
+                                                    ref["version_id"],json.dumps(ref)))
+        # No live Station. The domain result and rating checks remain in place.
+        src.order_media.verify_original = lambda *args: args[-1]["content_ref"]
+        reader = muse_installation.image_frame_reader()
+        from src.content_rating import ContentRatingStore
+        ratings = ContentRatingStore(store.db_path, domain="image")
+        identity = dict(version_id="vfa1_" + ref["version_id"], project_id="project", actor_user_id="owner")
+        reader.read_result(task, 0)
+        ratings.mark_rating(**identity)
+        try:
+            reader.read_result(task, 0)
+        except TaskNotFound as exc:
+            assert str(exc) == "output_not_found", exc
+        else:
+            raise AssertionError("restricted image was readable")
+        ratings.clear_rating(**identity)
+        reader.read_result(task, 0)
+    elif mode == "input":
         os.environ[prefix + "INPUT_TOKEN"] = cfg["token"]
         reader = muse_installation.image_input_reader() if media == "image" else muse_installation.video_input_reader()
     else:
@@ -97,6 +148,18 @@ caller = server.CALLER.set(owner)
 try:
     assert call().is_error
     server.mcp.muse_host = text_host(media, allowed=allowed)
+    if "frame" in cfg:
+        version = "vfa1_11111111-1111-7111-8111-111111111111"
+        resolve = muse_installation.frame_selector(cfg["frame"], cfg["frame_token"])
+        ref = dict(artifact_id=version, purpose="first_frame")
+        args["references"] = dict(images=[ref])
+        assert call().is_error
+        server.mcp.muse_host = text_host(media, allowed=allowed, select_frame=resolve)
+        assert call(references=dict(images=[ref, ref])).is_error
+        assert call(references=dict(images=[dict(ref, purpose="last_frame")])).is_error
+        assert call(references=dict(images=[dict(ref, artifact_id=version[:-1]+"2")])).is_error
+        assert call(references=dict(images=[dict(ref, sha256=cfg["frame"])])).is_error
+        assert call(image_output=dict(slot=0)).is_error
     assert call(channel_account_id="other").is_error
     assert call(idempotency_key="denied").is_error
     server.CALLER.set(dict(owner, user_id="other"))
