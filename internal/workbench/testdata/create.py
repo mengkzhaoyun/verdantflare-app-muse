@@ -379,6 +379,43 @@ async def managed_station():
             await running
 
 
+async def authenticated_create():
+    import httpx
+    import secrets
+    from unittest.mock import patch
+    bearer = secrets.token_hex(32)
+    env = {domain + "_MCP_BEARER_TOKEN": bearer, prefix + "CREATION": "mcp"}
+    headers = {"Authorization": "Bearer " + bearer, "X-Organization-Id": org,
+               "X-User-Id": user, "Accept": "application/json, text/event-stream"}
+    with patch.dict(os.environ, env), server._muse_creation():
+        assert (await server.mcp.call_tool(media + ".create", args)).is_error
+        async with server.mcp.session_manager.run(), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=server.app), base_url="http://localhost:8000") as client:
+            async def invoke(tool, identity=headers, **changes):
+                rpc = dict(jsonrpc="2.0", id=1, method="tools/call",
+                           params=dict(name=media + "." + tool, arguments=dict(args, **changes)))
+                response = await client.post("/mcp", headers=identity, json=rpc)
+                if response.status_code in (401, 403):
+                    assert identity != headers
+                    return {"isError": True}
+                assert response.status_code == 200, response.status_code
+                return response.json()["result"]
+            for invalid in (dict(headers, Authorization="Bearer invalid"),
+                            dict(headers, **{"X-User-Id":"other"}),
+                            [*headers.items(), ("X-Organization-Id", org)]):
+                assert (await invoke("create", invalid))["isError"]
+            assert (await invoke("create", approved=True))["isError"]
+            result = await invoke("create")
+            assert not result.get("isError"), result.get("structuredContent", {}).get("error", {}).get("code")
+            data = result["structuredContent"]
+            assert data["status"] == "queued" and data["project_id"] == project
+            assert not any(v in json.dumps(data) for v in (cfg["account"], args["prompt"], cfg["token"], bearer))
+            alias = await invoke("generate")
+            assert alias["structuredContent"]["task_id"] == data["task_id"]
+            assert (await invoke("create", prompt="changed"))["isError"]
+            return data["task_id"]
+
+
 caller = server.CALLER.set(owner)
 try:
     if mode in ("station-result","notify"):
@@ -403,6 +440,12 @@ try:
         with patch.object(server.mcp, "muse_execution_policy", allowed, create=True), server._muse_creation():
             assert call().is_error
         os.environ.update(MUSE_IMAGE_FRAME_ORIGIN=cfg["frame"], MUSE_IMAGE_FRAME_TOKEN=cfg["frame_token"])
+    if os.getenv("MUSE_TEST_MCP_HTTP") == "1":
+        task = asyncio.run(authenticated_create())
+        assert not hasattr(server.mcp, "muse_host") and not hasattr(server.mcp, "muse_execution_policy")
+        assert call().is_error
+        print(json.dumps(task))
+        sys.exit()
     with patch.object(server.mcp, "muse_execution_policy", allowed, create=True), server._muse_creation():
         host = server.mcp.muse_host
         with patch.object(server.mcp, "muse_execution_policy", None):
