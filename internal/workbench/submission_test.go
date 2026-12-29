@@ -135,3 +135,55 @@ func TestSubmissionSession(t *testing.T) {
 		t.Fatal("session survived gateway restart")
 	}
 }
+
+func TestProjectImageSender(t *testing.T) {
+	ctx := t.Context()
+	sc := core.Scope{Org: "org", User: "owner", Project: "project"}
+	dir, err := os.MkdirTemp("", "muse-send-")
+	check(t, err)
+	defer os.RemoveAll(dir)
+	ln, err := net.Listen("unix", filepath.Join(dir, "submit.sock"))
+	check(t, err)
+	defer ln.Close()
+	sender := desktopSender{scope: sc, account: "account", controller: filepath.Join(dir, "control.sock"),
+		verification: "abcdefff-0000-4000-8000-000000000003", revision: "abcdefff-0000-4000-8000-000000000002"}
+	ref := core.ReferenceData{Artifact: "vfa1_00000000-0000-7000-8000-000000000001", Data: []byte("reference")}
+	pin := &core.ProjectInput{Revision: "00000000-0000-4000-8000-000000000004",
+		References: []core.Reference{{Artifact: ref.Artifact, SHA256: fmt.Sprintf("%x", sha256.Sum256(ref.Data))}}}
+	r := core.Request{Scope: sc, Media: core.Image, Account: "account", Key: "key", DomainTask: "task", Operation: "generate", Model: "muse-image-2", InputHash: strings.Repeat("1", 64), Import: pin}
+	if _, _, _, e := sender.open(ctx, r); e != core.ErrAccess {
+		t.Fatal("unconfigured reader")
+	}
+	reads := 0
+	sender.projects = &ProjectImageHost{Read: func(_ context.Context, req core.Request) ([]byte, []core.ReferenceData, error) {
+		reads++
+		if req != r {
+			t.Fatal("wrong project input")
+		}
+		if reads == 1 {
+			return nil, nil, core.ErrAccess
+		}
+		return []byte("base"), []core.ReferenceData{ref}, nil
+	}}
+	r.Operation = "edit"
+	if _, _, _, e := sender.open(ctx, r); e != core.ErrAccess || reads != 0 {
+		t.Fatal("missing edit base")
+	}
+	pin.Artifact = "vfa1_00000000-0000-7000-8000-000000000002"
+	pin.SHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte("base")))
+	if _, _, _, e := sender.open(ctx, r); e != core.ErrAccess || reads != 1 {
+		t.Fatal("lost project authorization")
+	}
+	pipe, base, refs, e := sender.open(ctx, r)
+	check(t, e)
+	defer pipe.Close()
+	conn, e := ln.Accept()
+	check(t, e)
+	defer conn.Close()
+	var header []string
+	check(t, json.NewDecoder(conn).Decode(&header))
+	if len(header) != 11 || header[0] != "submit-project-v1" || header[9] != "edit" || header[10] != pin.Revision ||
+		string(base) != "base" || len(refs) != 1 || refs[0].Artifact != ref.Artifact || string(refs[0].Data) != "reference" {
+		t.Fatal("project header or inputs changed")
+	}
+}

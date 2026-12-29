@@ -175,19 +175,27 @@ class DesktopStream:
         return self.reader.readline(4) == (b"ok\n" if self.binary else "ok\n")
 
     def first_frame(self, proof, digest):
+        return self._image(proof, ["frame-v1"], digest)
+
+    def project_image(self, proof, index, pin):
+        return self._image(proof, ["project-image-v1", str(index)], pin.sha256, pin)
+
+    def _image(self, proof, prefix, digest, pin=None):
         from muse_composer import Attachment
         from muse_image import inspect_image
         if not self.binary:
             raise ComposerStopped("invalid_frame_transfer")
-        self.send([proof, "frame-v1", "0"])
+        self.send([proof, *prefix, "0"])
         header = self.reader.read(4)
         size = int.from_bytes(header, "big")
         if len(header) != 4 or not 0 < size <= 256 << 20:
             raise ComposerStopped("invalid_frame_transfer")
+        if pin is not None and size != pin.size:
+            raise ComposerStopped("attachment_mismatch")
         data = bytearray()
         while len(data) < size:
             if data:
-                self.send([proof, "frame-v1", str(len(data))])
+                self.send([proof, *prefix, str(len(data))])
             length = min(512 << 10, size - len(data))
             chunk = self.reader.read(length)
             if len(chunk) != length:
@@ -199,6 +207,8 @@ class DesktopStream:
         mime = ("image/webp" if content.startswith(b"RIFF") else
                 "image/png" if content.startswith(b"\x89PNG") else "image/jpeg")
         try:
+            if pin is not None and pin.mime != mime:
+                raise ComposerStopped("attachment_mismatch")
             inspect_image(content, mime)
         except ValueError:
             raise ComposerStopped("invalid_frame") from None
@@ -218,15 +228,19 @@ def serve_submission(owner, source, sink, *, load, observe):
         fields = json.loads(line)
     except ValueError:
         raise ComposerStopped("invalid_submission") from None
-    if not isinstance(fields, list) or len(fields) not in (9, 10) or not all(isinstance(v, str) for v in fields):
+    if not isinstance(fields, list) or len(fields) not in (9, 10, 11) or not all(isinstance(v, str) for v in fields):
         raise ComposerStopped("invalid_submission")
     version, scope, verification, revision, media, account, task_id, key, digest = fields[:9]
+    project = len(fields) == 11
+    if project and (version != "submit-project-v1" or media != "image" or fields[9] not in ("edit", "reference")
+                    or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", fields[10])):
+        raise ComposerStopped("invalid_submission")
     frame_hash = fields[9] if len(fields) == 10 else None
     if frame_hash is not None and (version != "submit-frame-v1" or media != "video"
                                    or not re.fullmatch("[a-f0-9]{64}", frame_hash)):
         raise ComposerStopped("invalid_submission")
     nonce = r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}"
-    if ((frame_hash is None and version != "submit-text-v1") or media not in ("image", "video")
+    if ((not project and frame_hash is None and version != "submit-text-v1") or media not in ("image", "video")
             or not all(re.fullmatch(nonce, v) for v in (verification, revision))
             or not all(re.fullmatch("[a-f0-9]{64}", v) for v in (scope, digest))
             or not all(re.fullmatch("[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,191}", v) for v in (account, task_id, key))):
@@ -243,13 +257,22 @@ def serve_submission(owner, source, sink, *, load, observe):
         query = dict(media=media, account=account, task_id=task_id, key=key, digest=digest)
         if frame_hash:
             query["frame_digest"] = frame_hash
+        if project:
+            query.update(purpose=fields[9], revision_id=fields[10])
         row = load(**query)
         binding = row.binding()
         expected = dict(schema_version=1, domain_task_id=task_id, idempotency_key=key,
                         channel_account_id=account, model_id="muse-" + media + "-2",
                         operation="generate", input_sha256=digest)
         kind, purpose = ("task_output", "first_frame") if frame_hash else ("text", "generate")
-        if (row.media != media or row.purpose != purpose or row.pin or row.references
+        if project:
+            kind, purpose = "user_import", fields[9]
+            if purpose == "edit":
+                expected["operation"] = "edit"
+            if ((purpose == "edit") != bool(row.pin) or (not row.pin and not row.references)
+                    or binding["scope"].get("revision_id") != fields[10]):
+                raise ComposerStopped("submission_mismatch")
+        if (row.media != media or row.purpose != purpose or (not project and (row.pin or row.references))
                 or bool(row.frame) != bool(frame_hash) or (frame_hash and row.frame.sha256 != frame_hash)
                 or binding.get("kind") != kind or binding.get("media") != media
                 or binding.get("purpose") != purpose or _scope_id(binding["scope"]) != scope
@@ -268,6 +291,9 @@ def serve_submission(owner, source, sink, *, load, observe):
     message = render_message(task)
 
     def listen(page):
+        if project:
+            pins = ((task.pin,) if task.pin else ()) + tuple(task.references)
+            return observe(page, media=media, message=message, image_digests=tuple(pin.sha256 for pin in pins))
         return observe(page, media=media, message=message, frame_digest=frame_hash)
 
     review = SubmissionReview(listen)
@@ -348,7 +374,13 @@ def dispatch_task(owner, task, *, reload_task, render, observe, stream,
     expected.extend(item.sha256 for item in task.references)
     if task.frame and (files or task.pin or task.references or task.media != "video" or not stream.binary):
         raise ComposerStopped("invalid_frame_transfer")
-    if ((not task.frame and [item.digest for item in files] != expected) or
+    project_images = ()
+    if task.media == "image" and expected and stream.binary:
+        if (files or binding.get("kind") != "user_import" or task.purpose not in ("edit", "reference")
+                or (task.purpose == "edit") != bool(task.pin)):
+            raise ComposerStopped("attachment_mismatch")
+        project_images = ((task.pin,) if task.pin else ()) + tuple(task.references)
+    if ((not task.frame and not project_images and [item.digest for item in files] != expected) or
             any(sha256(item.content).hexdigest() != item.digest for item in files)
             or (verify_files is not None and not callable(verify_files))):
         raise ComposerStopped("attachment_mismatch")
@@ -406,6 +438,8 @@ def dispatch_task(owner, task, *, reload_task, render, observe, stream,
             raise ComposerStopped("not_claimed")
         if task.frame:
             files = (stream.first_frame(proof, task.frame.sha256),)
+        elif project_images:
+            files = tuple(stream.project_image(proof, i, pin) for i, pin in enumerate(project_images))
         receipt = sender.send_once(message, files, verify_files=verify)
         try:
             stream.send([proof, "done", receipt.job])

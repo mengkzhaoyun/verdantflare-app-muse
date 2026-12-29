@@ -45,6 +45,25 @@ class StoredDispatchTests(unittest.TestCase):
                     DesktopStream(source, sink, binary=True).first_frame("proof", digest)
                 self.assertEqual(json.loads(sink.getvalue()), ["proof", "frame-v1", "0"])
 
+    def test_project_image_checks_slot_size_mime_and_digest(self):
+        from hashlib import sha256
+        import sys
+        self.addCleanup(setattr, sys, "path", sys.path)
+        sys.path = [*sys.path, str(Path(__file__).resolve().parents[1] / "python")]
+        from muse_dispatch import DesktopStream
+        data = b"RIFFunexpected"
+        for size, mime, digest, error in (
+                (len(data)+1, "image/webp", sha256(data).hexdigest(), "attachment_mismatch"),
+                (len(data), "image/png", sha256(data).hexdigest(), "attachment_mismatch"),
+                (len(data), "image/webp", "0"*64, "frame_changed"),
+                (len(data), "image/webp", sha256(data).hexdigest(), "invalid_frame")):
+            source = io.BytesIO(len(data).to_bytes(4, "big")+data)
+            sink = io.BytesIO()
+            pin = SimpleNamespace(size=size, mime=mime, sha256=digest)
+            with self.assertRaisesRegex(ComposerStopped, error):
+                DesktopStream(source, sink, binary=True).project_image("proof", 2, pin)
+            self.assertEqual(json.loads(sink.getvalue()), ["proof", "project-image-v1", "2", "0"])
+
     def test_submission_refuses_stale_or_changed_work(self):
         import threading
         from muse_dispatch import serve_submission

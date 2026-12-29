@@ -35,6 +35,9 @@ func TestComposerLedger(t *testing.T) {
 		if media == Video && os.Getenv("MUSE_LOCAL_FIXTURES") != "" {
 			modes = append(modes, "first-frame")
 		}
+		if media == Image && os.Getenv("MUSE_LOCAL_FIXTURES") != "" {
+			modes = append(modes, "edit", "reference")
+		}
 		for _, mode := range modes {
 			t.Run(string(media)+"-"+mode, func(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "orders.db")
@@ -68,6 +71,38 @@ func TestComposerLedger(t *testing.T) {
 					parameters["duration_seconds"] = 5
 					parameters["image_output"] = map[string]any{"slot": 0, "sha256": hash(source), "image_task": "imgtask-1111111111111111", "artifact_id": parameters["artifact_id"]}
 				}
+				var refs []ReferenceData
+				if mode == "edit" || mode == "reference" {
+					pin := &ProjectInput{Revision: "00000000-0000-4000-8000-000000000004"}
+					r.Import = pin
+					project := map[string]any{"kind": "user_import", "purpose": mode, "scope": map[string]string{"organization_id": r.Org, "user_id": r.User, "project_id": r.Project, "revision_id": pin.Revision}}
+					parameters["project_input"] = project
+					var ids []string
+					var items []map[string]any
+					for i, name := range []string{"I3-lake.webp", "I5-iceland.webp", "I4-gold.webp"} {
+						if i == 0 && mode != "edit" {
+							continue
+						}
+						data, e := os.ReadFile(filepath.Join(os.Getenv("MUSE_LOCAL_FIXTURES"), name))
+						must(t, e)
+						id := "vfa1_11111111-1111-7111-8111-11111111111" + string(rune('1'+i))
+						item := map[string]any{"artifact_id": id, "sha256": hash(data), "mime": "image/webp", "size": len(data), "path": name}
+						if i == 0 {
+							r.Operation = "edit"
+							pin.Artifact, pin.SHA256 = id, hash(data)
+							source = data
+							parameters["artifact_id"] = id
+							project["file"] = item
+						} else {
+							ids = append(ids, id)
+							items = append(items, item)
+							pin.References = append(pin.References, Reference{id, hash(data)})
+							refs = append(refs, ReferenceData{id, data})
+						}
+					}
+					parameters["reference_artifact_ids"] = ids
+					project["references"] = items
+				}
 				params, err := json.Marshal(parameters)
 				must(t, err)
 				r.InputHash = hash(params)
@@ -76,8 +111,13 @@ func TestComposerLedger(t *testing.T) {
 				run, cancel := context.WithTimeout(ctx, 40*time.Second)
 				defer cancel()
 				cmd := exec.CommandContext(run, "python", "-B", "-X", "utf8", "testdata/composer.py", string(media), mode)
-				if mode == "first-frame" {
-					cmd.Args = append(cmd.Args, r.Source.SHA256)
+				if r.Import != nil {
+					cmd.Args = append(cmd.Args, string(params))
+				}
+				if mode == "first-frame" || r.Import != nil {
+					if r.Source != nil {
+						cmd.Args = append(cmd.Args, r.Source.SHA256)
+					}
 					cmd.Env = []string{}
 					for _, v := range os.Environ() {
 						if !strings.HasPrefix(v, "MUSE_LOCAL_FIXTURES=") {
@@ -99,7 +139,12 @@ func TestComposerLedger(t *testing.T) {
 						cmd.Wait()
 					}
 				}()
-				if mode == "first-frame" {
+				if r.Import != nil {
+					identity, _ := json.Marshal([]string{r.Org, r.User, r.Project})
+					err = json.NewEncoder(in).Encode([]string{"submit-project-v1", hash(identity),
+						"abcdefff-0000-4000-8000-000000000003", "abcdefff-0000-4000-8000-000000000002",
+						string(media), account, r.DomainTask, r.Key, r.InputHash, mode, r.Import.Revision})
+				} else if mode == "first-frame" {
 					identity, _ := json.Marshal([]string{r.Org, r.User, r.Project})
 					err = json.NewEncoder(in).Encode([]string{"submit-frame-v1", hash(identity),
 						"abcdefff-0000-4000-8000-000000000003", "abcdefff-0000-4000-8000-000000000002",
@@ -109,7 +154,11 @@ func TestComposerLedger(t *testing.T) {
 				}
 				must(t, err)
 				pipe := browserPipe{out, in}
-				err = s.DispatchDesktop(run, r, nil, nil, pipe)
+				if r.Import != nil {
+					err = s.DispatchDesktop(run, r, source, refs, pipe)
+				} else {
+					err = s.DispatchDesktop(run, r, nil, nil, pipe)
+				}
 				if mode != "disconnect" {
 					must(t, err)
 				} else {
@@ -306,6 +355,73 @@ func TestFrameTransferStopsBeforeNextChunk(t *testing.T) {
 			must(t, e)
 			if call.State != Unknown || call.Accepted != nil || call.Job != "" {
 				t.Fatal("unsafe retry or false acceptance")
+			}
+		})
+	}
+}
+
+func TestOrderedImageTransferRequiresNextInput(t *testing.T) {
+	for _, mode := range []string{"repeat", "skip", "claim", "revoke"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			s := database(t, filepath.Join(t.TempDir(), "orders.db"))
+			proof := strings.Repeat("1", 64)
+			r := request(Image, "edit")
+			account, err := desktopAccount(r.Scope, proof)
+			must(t, err)
+			must(t, s.BindDesktopAccount(ctx, r.Scope, proof))
+			must(t, s.SetGrant(ctx, r.Org, account, Image, true))
+			r.Account, r.Model, r.Operation = account, "muse-image-2", "edit"
+			base := []byte("original")
+			ref := ReferenceData{"vfa1_00000000-0000-7000-8000-000000000002", []byte("reference")}
+			r.Import = &ProjectInput{Revision: "00000000-0000-4000-8000-000000000004",
+				Artifact: "vfa1_00000000-0000-7000-8000-000000000001", SHA256: hash(base),
+				References: []Reference{{ref.Artifact, hash(ref.Data)}}}
+			_, err = s.Enqueue(ctx, r)
+			must(t, err)
+			host, worker := net.Pipe()
+			defer worker.Close()
+			must(t, worker.SetDeadline(time.Now().Add(8*time.Second)))
+			result := make(chan error, 1)
+			go func() { result <- s.DispatchDesktop(ctx, r, base, []ReferenceData{ref}, host) }()
+			enc := json.NewEncoder(worker)
+			must(t, enc.Encode([]string{proof, "ready", r.Org, r.User, r.Project, r.DomainTask, r.Key, account, string(r.Media), r.Model, r.Operation, r.InputHash, hash(base), hash(ref.Data)}))
+			ack := make([]byte, 3)
+			_, err = io.ReadFull(worker, ack)
+			must(t, err)
+			if string(ack) != "ok\n" {
+				t.Fatal("ready")
+			}
+			must(t, enc.Encode([]string{proof, "project-image-v1", "0", "0"}))
+			chunk := make([]byte, 4+len(base))
+			_, err = io.ReadFull(worker, chunk)
+			must(t, err)
+			if int(binary.BigEndian.Uint32(chunk)) != len(base) || !bytes.Equal(chunk[4:], base) {
+				t.Fatal("wrong base image")
+			}
+			next := []string{proof, "project-image-v1", "1", "0"}
+			switch mode {
+			case "repeat":
+				next[2] = "0"
+			case "skip":
+				next[2] = "2"
+			case "claim":
+				next = []string{proof, "claim", r.InputHash, hash(base), hash(ref.Data)}
+			case "revoke":
+				must(t, s.SetGrant(ctx, r.Org, account, Image, false))
+			}
+			must(t, enc.Encode(next))
+			if n, e := worker.Read(ack); n != 0 || e != io.EOF {
+				t.Fatal("leaked another attachment")
+			}
+			if <-result == nil {
+				t.Fatal("accepted invalid transfer")
+			}
+			call, e := s.ByKey(ctx, r.Scope, r.Key)
+			must(t, e)
+			if call.State != Unknown || call.Job != "" || call.Accepted != nil {
+				t.Fatal("unsafe retry state")
 			}
 		})
 	}

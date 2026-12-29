@@ -61,10 +61,13 @@ def run(pw, root, media):
 
     def observe(page, **order):
         expected = payload
-        if recovering or first_frame:
+        if recovering or first_frame or project_images:
             expected = dict(media=order["media"], message=order["message"])
             assert expected == payload
-            assert bool(order["frame_digest"]) == bool(first_frame or os.getenv("TEST_FRAME_CREATE"))
+            if project_images:
+                assert order["image_digests"] == tuple(pin.sha256 for pin in ((task.pin,) if task.pin else ()) + task.references)
+            else:
+                assert bool(order["frame_digest"]) == bool(first_frame or os.getenv("TEST_FRAME_CREATE"))
             if first_frame:
                 assert order["frame_digest"] == digest
 
@@ -73,7 +76,7 @@ def run(pw, root, media):
               fetch('/__offline__', {method:'POST', body:JSON.stringify({media,message:field.value})});
             }, true)""", media)
             def decode(res):
-                if recovering or first_frame:
+                if recovering or first_frame or project_images:
                     from test_muse_original import ViewerTests
                     history = ViewerTests()
                     history.page = page
@@ -85,9 +88,10 @@ def run(pw, root, media):
                                       decode, timeout=3000)
         return subscribe
 
+    project_images = sys.argv[2] in ("edit", "reference")
     first_frame = sys.argv[2] == "first-frame"
     recovering = len(sys.argv) == 6 and sys.argv[5] == "recover"
-    if recovering or first_frame:
+    if recovering or first_frame or project_images:
         identity = json.dumps(["muse-orders-v1", org, user, project, proof], separators=(",", ":"))
         account = "muse_" + sha256(identity.encode()).hexdigest()
     else:
@@ -162,16 +166,27 @@ def run(pw, root, media):
     prefix = "请生成一张图片。" if image else "请生成一段视频。"
     if first_frame:
         prefix = "请以第一张附件图片为首帧生成一段视频。时长 5 秒。"
+    task_scope = TextScope("org", "owner", "project")
+    operation = "generate"
+    if project_images:
+        assert "MUSE_LOCAL_FIXTURES" not in os.environ
+        from muse_project import ProjectScope
+        params = json.loads(sys.argv[3])
+        task_scope = ProjectScope(**params["project_input"]["scope"])
+        prefix = "请按附件顺序使用参考图，生成一张图片。"
+        if sys.argv[2] == "edit":
+            operation = "edit"
+            prefix = "请编辑第一张附件图片，其余附件按顺序作为参考图。"
     payload["message"] = prefix + "\ntest prompt"
 
     expected = Orders._intent(task="task-composer", key="composer", account=account,
-                              model=model, operation="generate", parameters=params)
+                              model=model, operation=operation, parameters=params)
     authority = dict(organization_id="org", user_id="owner")
     record = SimpleNamespace(project_id="project", task_id="task-composer", video_task_id="task-composer",
                              engine="muse", service="muse", model=model, idempotency_key="composer",
                              request=params, request_params=dict(params, channel_authority=authority),
                              authority=authority, input_digest=expected["input_sha256"])
-    task = validate_record(record, media, TextScope("org", "owner", "project"), account, expected)
+    task = validate_record(record, media, task_scope, account, expected)
 
     class TestStream(DesktopStream):
         def send(self, event):
@@ -180,7 +195,7 @@ def run(pw, root, media):
             super().send(event)
 
     with patch.object(Viewer, "launch", launch):
-        if first_frame:
+        if first_frame or project_images:
             from muse_dispatch import serve_submission
             owner.close()
             owner.online = True
@@ -188,7 +203,10 @@ def run(pw, root, media):
             owner.revision = "abcdefff-0000-4000-8000-000000000002"
 
             def load(**query):
-                assert query["frame_digest"] == task.frame.sha256
+                if project_images:
+                    assert query["purpose"] == task.purpose and query["revision_id"] == task.scope.revision_id
+                else:
+                    assert query["frame_digest"] == task.frame.sha256
                 return task
 
             serve_submission(owner, sys.stdin.buffer, sys.stdout.buffer, load=load, observe=observe)

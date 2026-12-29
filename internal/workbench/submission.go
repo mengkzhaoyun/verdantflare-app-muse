@@ -21,6 +21,7 @@ import (
 type desktopSender struct {
 	controller, verification, revision, account string
 	scope                                       core.Scope
+	projects                                    *ProjectImageHost
 }
 
 var submissionDigest = regexp.MustCompile("^[0-9a-f]{64}$")
@@ -29,9 +30,9 @@ var submissionDigest = regexp.MustCompile("^[0-9a-f]{64}$")
 // record. DispatchDesktop must still authorize every step before the click.
 func (s desktopSender) open(ctx context.Context, r core.Request) (io.ReadWriteCloser, []byte, []core.ReferenceData, error) {
 	if !filepath.IsAbs(s.controller) || !sessionID.MatchString(s.verification) || !sessionID.MatchString(s.revision) ||
-		s.scope != r.Scope || s.account != r.Account || r.Import != nil ||
+		s.scope != r.Scope || s.account != r.Account ||
 		(r.Media != core.Image && r.Media != core.Video) || r.Model != "muse-"+string(r.Media)+"-2" ||
-		r.Operation != "generate" || !submissionDigest.MatchString(r.InputHash) {
+		(r.Operation != "generate" && !(r.Operation == "edit" && r.Import != nil)) || !submissionDigest.MatchString(r.InputHash) {
 		return nil, nil, nil, core.ErrAccess
 	}
 	for _, id := range []string{r.Org, r.User, r.Project, r.Account, r.Key, r.DomainTask} {
@@ -42,6 +43,25 @@ func (s desktopSender) open(ctx context.Context, r core.Request) (io.ReadWriteCl
 	identity, _ := json.Marshal([]string{r.Org, r.User, r.Project})
 	scope := fmt.Sprintf("%x", sha256.Sum256(identity))
 	header := []string{"submit-text-v1", scope, s.verification, s.revision, string(r.Media), r.Account, r.DomainTask, r.Key, r.InputHash}
+	var data []byte
+	var refs []core.ReferenceData
+	if p := r.Import; p != nil {
+		if r.Media != core.Image || r.Source != nil || s.projects == nil || s.projects.Read == nil ||
+			!p.ValidImageInput(r.Operation) {
+			return nil, nil, nil, core.ErrAccess
+		}
+		purpose := "reference"
+		if r.Operation == "edit" {
+			purpose = "edit"
+		}
+		header[0] = "submit-project-v1"
+		header = append(header, purpose, p.Revision)
+		var err error
+		data, refs, err = s.projects.Read(ctx, r)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
 	if r.Source != nil {
 		if r.Media != core.Video || !submissionDigest.MatchString(r.Source.SHA256) || r.Source.Slot < 0 || !recoveryID.MatchString(r.Source.ID) {
 			return nil, nil, nil, core.ErrAccess
@@ -63,13 +83,22 @@ func (s desktopSender) open(ctx context.Context, r core.Request) (io.ReadWriteCl
 		conn.Close()
 		return nil, nil, nil, err
 	}
-	return conn, nil, nil, nil
+	return conn, data, refs, nil
+}
+
+// ProjectImageHost belongs to the installation. Lookup must resolve all
+// Image tasks (including text) with fresh project authorization. Read retrieves
+// the pinned project revision and ordered inputs, never the latest versions.
+type ProjectImageHost struct {
+	Lookup func(context.Context, channel.Principal, string) (channel.ProjectTask, error)
+	Read   func(context.Context, core.Request) ([]byte, []core.ReferenceData, error)
 }
 
 // SubmissionConfig is supplied by the installation. Registration and Allowed
 // must be live policy checks, never flags from the MCP request or desktop UI.
 type SubmissionConfig struct {
 	RecoveryConfig
+	Projects     *ProjectImageHost
 	Registration func(channel.Principal) channel.DesktopRegistration
 	Allowed      func(channel.Principal, string, string) bool
 }
@@ -91,6 +120,23 @@ func managedSubmission(db *core.Store, sc core.Scope, c Credentials, ib, vb stri
 	lookup, err := channel.NewSubmissionLookup(sc, cfg.Account, cfg.Readers)
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	if cfg.Projects != nil {
+		projects := *cfg.Projects
+		if _, ok := cfg.Readers[core.Image]; !ok || projects.Lookup == nil || projects.Read == nil {
+			return nil, nil, nil, core.ErrInvalid
+		}
+		cfg.Projects = &projects
+		fallback := lookup
+		lookup = func(ctx context.Context, p channel.Principal, id string) (channel.ProjectTask, error) {
+			if p.Media != core.Image {
+				return fallback(ctx, p, id)
+			}
+			if p.Scope != sc || !recoveryID.MatchString(id) {
+				return channel.ProjectTask{}, core.ErrAccess
+			}
+			return projects.Lookup(ctx, p, id)
+		}
 	}
 	reserved := map[string]bool{c.Management: true, c.Image: true, c.Video: true, ib: true, vb: true}
 	for _, b := range cfg.Readers {
@@ -134,7 +180,7 @@ func managedSubmission(db *core.Store, sc core.Scope, c Credentials, ib, vb stri
 			if status != http.StatusOK || d.session.Load() != s {
 				return nil, nil, nil, core.ErrAccess
 			}
-			sender := desktopSender{controller: socket, scope: sc, account: cfg.Account, verification: s.verification, revision: revision}
+			sender := desktopSender{projects: cfg.Projects, controller: socket, scope: sc, account: cfg.Account, verification: s.verification, revision: revision}
 			return sender.open(ctx, r)
 		}
 		q, e := channel.NewDesktopQueue(ctx, db, sc, proof, h)
