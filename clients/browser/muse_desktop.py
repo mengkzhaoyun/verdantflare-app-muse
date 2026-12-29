@@ -100,7 +100,6 @@ class Viewer:
         return self.x is not None and self.x.poll() is None and bool(self.browser and self.browser.pages)
 
     def start(self, profile):
-        from playwright.sync_api import sync_playwright
         self.x = subprocess.Popen([
             "/usr/bin/Xvnc", ":1", "-geometry", "1600x900", "-depth", "24",
             "-nolisten", "tcp", "-interface", "0.0.0.0", "-websocketPort", "48083",
@@ -114,16 +113,21 @@ class Viewer:
             if Path("/tmp/.X11-unix/X1").exists():
                 break
             time.sleep(.05)
+        self.launch(profile, interactive=True)
+
+    def launch(self, profile, *, interactive):
+        from playwright.sync_api import sync_playwright
         self.driver = sync_playwright().start()
         self.browser = self.driver.chromium.launch_persistent_context(
-            str(profile), executable_path="/usr/bin/chromium", headless=False,
+            str(profile), executable_path="/usr/bin/chromium", headless=not interactive,
             no_viewport=True, timeout=6000, accept_downloads=False,
             proxy={"server": PROXY, "bypass": "<-loopback>"},
             args=["--kiosk", "--class=MuseLogin", "--window-position=0,0",
                   "--window-size=1600,900", "--no-first-run", "--disable-quic",
                   "--disable-background-networking", "--disable-sync",
                   "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"])
-        self.fit = WindowFit()
+        if interactive:
+            self.fit = WindowFit()
         page = self.browser.pages[0]
         self.track_account_link(page)
         response = page.goto(HOME, wait_until="commit", timeout=7000)
@@ -280,6 +284,9 @@ class Controller:
         self.state, self.checked, self.last, self.online = "idle", 0, 0, False
         self.scope = None
         self.verification_id = ""
+        self.salt = secrets.token_hex(32)
+        self.gate = threading.Lock()
+        self.worker_cancel = None
 
     def close(self, state="idle"):
         if state != "idle":
@@ -341,6 +348,10 @@ class Controller:
         return hmac.new(bytes.fromhex(salt), b"muse-orders-v1:" + fp.encode(), hashlib.sha256).hexdigest()
 
     def handle(self, action, data):
+        with self.gate:
+            return self._handle(action, data)
+
+    def _handle(self, action, data):
         scope = data.get("scope")
         if not isinstance(scope, str) or not SCOPE.fullmatch(scope) or self.scope not in (None, scope):
             return 403, {}
@@ -351,6 +362,9 @@ class Controller:
             if data.get("revision") != self.revision or data.get("session_id") != self.session:
                 return 409, {}
             if action == "open":
+                if self.worker_cancel is not None:
+                    self.worker_cancel.set()
+                    return 409, {}
                 if self.session:
                     return 409, {}
                 self.online = self.probe()

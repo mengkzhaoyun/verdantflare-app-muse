@@ -79,3 +79,34 @@ func TestDesktopAccountSharedQueue(t *testing.T) {
 		t.Fatal("video grant lost", err)
 	}
 }
+
+func TestDesktopCallAuthorization(t *testing.T) {
+	ctx := t.Context()
+	s := database(t, filepath.Join(t.TempDir(), "orders.db"))
+	r := request(Image, "single")
+	proof := strings.Repeat("c", 64)
+	key, err := desktopAccount(r.Scope, proof)
+	must(t, err)
+	r.Account = key
+	must(t, s.BindDesktopAccount(ctx, r.Scope, proof))
+	must(t, s.SetGrant(ctx, r.Org, key, Image, true))
+	c, err := s.Enqueue(ctx, r)
+	must(t, err)
+	must(t, s.CheckDesktopCall(ctx, r, c.ID, proof, Queued))
+	expect(t, s.CheckDesktopCall(ctx, r, c.ID, proof, Unknown), ErrState)
+	expect(t, s.CheckDesktopCall(ctx, r, c.ID, proof, Running), ErrInvalid)
+	expect(t, s.CheckDesktopCall(ctx, r, "another", proof, Queued), ErrConflict)
+	expect(t, s.CheckDesktopCall(ctx, r, c.ID, strings.Repeat("d", 64), Queued), ErrAccess)
+	other := r
+	other.Media = Video
+	expect(t, s.CheckDesktopCall(ctx, other, c.ID, proof, Queued), ErrConflict)
+	other = r
+	other.User = "other"
+	expect(t, s.CheckDesktopCall(ctx, other, c.ID, proof, Queued), ErrAccess)
+	_, err = s.Claim(ctx, r)
+	must(t, err)
+	expect(t, s.CheckDesktopCall(ctx, r, c.ID, proof, Queued), ErrState)
+	must(t, s.CheckDesktopCall(ctx, r, c.ID, proof, Unknown))
+	must(t, s.SetGrant(ctx, r.Org, key, Image, false))
+	expect(t, s.CheckDesktopCall(ctx, r, c.ID, proof, Unknown), ErrAccess)
+}

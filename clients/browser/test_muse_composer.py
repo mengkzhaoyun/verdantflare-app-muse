@@ -167,3 +167,86 @@ class BrowserSenderTests(unittest.TestCase):
         for value in (None, "", "invalid thread", "x"*193):
             self.assertIs(Trace(value, self.receipt.message, self.receipt.execution,
                                 self.receipt.job).matches("image"), False)
+
+    def test_preexisting_post_is_not_acceptance(self):
+        from muse_response import observe_submission
+        initial = self.receipt
+
+        @contextmanager
+        def observe():
+            with observe_submission(self.page, lambda _: True, lambda _: initial, 1000) as result:
+                self.page.evaluate("fetch('/', {method:'POST'}).then(r=>r.status)")
+                yield result
+
+        with self.assertRaisesRegex(ComposerStopped, "ambiguous_request"):
+            self.sender(observe).send_once("test")
+        self.assertEqual(self.page.evaluate("submissions"), 0)
+        self.assertFalse(self.pinned)
+
+    def test_unrelated_response_cannot_confirm(self):
+        from muse_response import observe_submission
+        self.page.evaluate("send.addEventListener('click',()=>fetch('/',{method:'POST',body:'other'}))")
+        def observe():
+            return observe_submission(self.page, lambda req: req.post_data == "test",
+                                      lambda res: self.receipt, 800)
+        with self.assertRaises(AcceptanceUnknown):
+            self.sender(observe).send_once("test")
+        self.assertEqual(self.page.evaluate("submissions"), 1)
+        self.assertFalse(self.pinned)
+
+    def test_two_matching_requests_are_ambiguous(self):
+        from muse_response import observe_submission
+        self.page.evaluate("""send.addEventListener('click',()=>{
+            for(let i=0;i<2;i++) fetch('/',{method:'POST',body:'test'})
+        })""")
+        def observe():
+            return observe_submission(self.page, lambda req: req.post_data == "test",
+                                      lambda res: self.receipt, 2000)
+        with self.assertRaises(AcceptanceUnknown):
+            self.sender(observe).send_once("test")
+        self.assertEqual(self.page.evaluate("submissions"), 1)
+        self.assertFalse(self.pinned)
+
+    def socket_sender(self, replies):
+        from muse_response import SocketResponses
+        observer = SocketResponses(self.page, lambda url: url == "wss://muse.ai/offline")
+
+        # Playwright's route_web_socket replaces the browser WebSocket object.
+        # Replay the frame events explicitly on the browser's click instead.
+        from unittest.mock import Mock
+        socket = Mock(url="wss://muse.ai/offline")
+        socket.is_closed.return_value = False
+        events = {}
+        socket.on.side_effect = events.__setitem__
+        observer.attach(socket)
+
+        def frames(data):
+            events["framesent"](data)
+            for reply in replies:
+                events["framereceived"](reply)
+
+        self.page.expose_function("offlineFrames", frames)
+        self.page.evaluate("""send.addEventListener('click',
+          () => offlineFrames('request-1:' + field.value), true)""")
+        return self.sender(lambda: observer.observe(
+            lambda frame: "request-1" if frame == "request-1:test" else None,
+            lambda frame, ticket: self.receipt if frame == ticket + ":job" else None,
+            timeout=600))
+
+    def test_socket_ignores_history_then_accepts_current(self):
+        sender = self.socket_sender(["older:job", "request-1:job"])
+        self.assertEqual(sender.send_once("test"), self.receipt)
+        self.assertEqual(self.pinned, [self.receipt])
+
+    def test_socket_history_alone_is_unknown(self):
+        sender = self.socket_sender(["older:job"])
+        with self.assertRaises(AcceptanceUnknown):
+            sender.send_once("test")
+        self.assertEqual(self.page.evaluate("submissions"), 1)
+        self.assertFalse(self.pinned)
+
+    def test_conversation_navigation_still_requires_receipt(self):
+        self.page.evaluate("""send.addEventListener('click', () =>
+            history.pushState({}, '', '/thread/current'))""")
+        self.assertEqual(self.sender().send_once("test"), self.receipt)
+        self.assertEqual(self.pinned, [self.receipt])

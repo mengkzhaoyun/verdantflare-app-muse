@@ -84,6 +84,19 @@ class Composer:
                 box.locator('img:visible, video:visible, [role=progressbar]:visible').count()):
             raise ComposerStopped("unconfirmed_draft")
 
+    def inspect(self):
+        page, url = self.page, self.page.url
+        self._guard(url)
+        field = page.get_by_role("textbox", name=_MESSAGE)
+        if field.count() != 1 or not field.is_editable() or field.input_value(timeout=1500):
+            raise ComposerStopped("composer_not_empty")
+        box = field.locator('xpath=ancestor::*[@role="button"][1]')
+        upload = box.locator('input[type=file]')
+        self._check_empty(box, upload)
+        if box.get_by_text(_PAYMENT).filter(visible=True).count():
+            raise ComposerStopped("manual_action_required")
+        return field, box, upload
+
     def send_once(self, text, attachments=(), *, verify_files=None):
         if self.used:
             raise ComposerStopped("already_attempted")
@@ -104,13 +117,7 @@ class Composer:
         page, url = self.page, self.page.url
         attempted = False
         try:
-            self._guard(url)
-            field = page.get_by_role("textbox", name=_MESSAGE)
-            if field.count() != 1 or not field.is_editable() or field.input_value(timeout=1500):
-                raise ComposerStopped("composer_not_empty")
-            box = field.locator('xpath=ancestor::*[@role="button"][1]')
-            upload = box.locator('input[type=file]')
-            self._check_empty(box, upload)
+            field, box, upload = self.inspect()
             if self.claim(self.media, text, attachments) is not True:
                 raise ComposerStopped("not_claimed")
             self._guard(url)
@@ -142,11 +149,17 @@ class Composer:
                         box.get_by_text(_PAYMENT).filter(visible=True).count()):
                     raise ComposerStopped("composer_changed")
                 self._guard(url)
+                arm = getattr(receipt, "arm", None)
+                if arm is not None and arm() is not True:
+                    raise ComposerStopped("ambiguous_request")
                 attempted = True
                 button.click(timeout=2500)
-            self._guard(url)
+            # A fresh conversation may replace the home URL after the click.
+            # Only a correlated receipt on the same Muse origin can confirm it.
+            after = page.url
+            self._guard(after)
             evidence = receipt()
-            self._guard(url)
+            self._guard(after)
             if (not attempted or not isinstance(evidence, Trace) or not evidence.matches(self.media)
                     or self.pin(evidence) is not True):
                 raise AcceptanceUnknown("submission_unknown")

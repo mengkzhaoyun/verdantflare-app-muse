@@ -53,3 +53,27 @@ func (s *Store) CheckDesktopAccount(ctx context.Context, sc Scope, proof string)
 	}
 	return nil
 }
+
+// CheckDesktopCall is the private browser's read-only authorization check.
+// Inspect requires a queued call. During submission the ledger must already
+// hold the exact claim. A login proof alone can never create a media grant.
+func (s *Store) CheckDesktopCall(ctx context.Context, r Request, callID, proof string, phase State) error {
+	if phase != Queued && phase != Unknown {
+		return ErrInvalid
+	}
+	account, err := desktopAccount(r.Scope, proof)
+	if err != nil || account != r.Account {
+		return ErrAccess
+	}
+	c, err := s.ByKey(ctx, r.Scope, r.Key)
+	if err != nil {
+		return err
+	}
+	if c.ID != callID || c.Account != account || !c.Matches(r) {
+		return ErrConflict
+	}
+	if c.State != phase || c.Accepted != nil || c.Job != "" || (phase == Unknown && c.Reason != "submission_unknown") {
+		return ErrState
+	}
+	return s.CheckAccess(ctx, c.Binding(r.Scope))
+}
