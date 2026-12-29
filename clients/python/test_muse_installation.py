@@ -11,6 +11,26 @@ from muse_task import TextScope
 
 
 class InstallationTest(unittest.TestCase):
+    def test_frame_database_cannot_initialize_or_write(self):
+        from muse_installation import _ReadOnlyImageView
+        with TemporaryDirectory() as folder:
+            view = _ReadOnlyImageView()
+            view.db_path = Path(folder) / "image #1.db"
+            with self.assertRaises(ValueError), view._get_conn():
+                self.fail("missing image database was created")
+            self.assertFalse(view.db_path.exists())
+            from contextlib import closing
+            with closing(sqlite3.connect(view.db_path)) as db, db:
+                db.execute("CREATE TABLE slots (idx INTEGER)")
+                db.execute("INSERT INTO slots VALUES (1)")
+            with view._get_conn() as db:
+                self.assertEqual(db.execute("SELECT idx FROM slots").fetchone()["idx"], 1)
+                for sql in ("DELETE FROM slots", "CREATE TABLE content_ratings (id TEXT)"):
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                        db.execute(sql)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                db.execute("SELECT 1")
+
     def test_creation_only_during_verified_host_lifetime(self):
         from types import SimpleNamespace
         from muse_installation import creation_session

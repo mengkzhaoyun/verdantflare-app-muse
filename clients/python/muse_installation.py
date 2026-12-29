@@ -109,6 +109,23 @@ class _ImageReader:
             return TaskRecord.from_row(row)
 
 
+class _ReadOnlyImageView:
+    """Use Image's output and rating checks without initializing its database."""
+
+    def ensure_ready(self):
+        # Schema creation and migrations belong to the primary Image service.
+        # Missing tables or columns must fail on the original SELECT.
+        if not self.db_path.is_file():
+            raise ValueError("missing_image_store")
+
+    @contextmanager
+    def _get_conn(self):
+        self.ensure_ready()
+        with closing(sqlite3.connect(self.db_path.absolute().as_uri() + "?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            yield db
+
+
 def _domain(media, scope, account, *, readonly):
     if media == "image":
         from src.channel_authority import authorize, create_client
@@ -197,8 +214,14 @@ def _reader(media, *, submission=False, frame=False):
         from src.content_rating import ContentRatingStore
         from src.order_view import registered_result
         from src.tasks import TaskStore
-        images = TaskStore.from_environment()
-        ratings = ContentRatingStore(images.db_path, domain="image")
+        class FrameTasks(_ReadOnlyImageView, TaskStore):
+            pass
+
+        class FrameRatings(_ReadOnlyImageView, ContentRatingStore):
+            pass
+
+        images = FrameTasks.from_environment()
+        ratings = FrameRatings(images.db_path, domain="image")
         actor = dict(organization_id=scope.organization_id, user_id=scope.user_id)
 
         def result(task, slot):

@@ -96,7 +96,15 @@ if mode in ("lookup", "input", "frame"):
         from src.content_rating import ContentRatingStore
         ratings = ContentRatingStore(store.db_path, domain="image")
         identity = dict(version_id="vfa1_" + ref["version_id"], project_id=project, actor_user_id=user)
-        reader.read_result(task, 0)
+        connect = sqlite3.connect
+        opens = []
+        def readonly(uri, *args, **kwargs):
+            assert kwargs.get("uri") and str(uri).endswith("?mode=ro"), "frame reader opened writable database"
+            opens.append(uri)
+            return connect(uri, *args, **kwargs)
+        with patch("sqlite3.connect", readonly):
+            reader.read_result(task, 0)
+        assert len(opens) >= 4
         ratings.mark_rating(**identity)
         try:
             reader.read_result(task, 0)
