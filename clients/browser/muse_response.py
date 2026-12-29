@@ -208,13 +208,13 @@ _MOUNTED_ACTIVITY = r"""pin => {
     const ids = [...replies.values()].flatMap(text =>
       text.match(/\b[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\b/gi) ?? []);
     // A reply can contradict a pinned project, never independently prove it.
-    if (ids.length>1 || (ids.length===1 && ids[0]!==pin.job)) return null;
+    if ((pin.requireReply && ids.length!==1) || ids.length>1 || (ids.length===1 && ids[0]!==pin.job)) return null;
   }
   return {goal, status:row.status, [image?'call':'delegate']:first.subject_id};
 }"""
 
 
-def mounted_activity(page, media, trace, text, *, current):
+def mounted_activity(page, media, trace, text, *, current, require_reply=False):
     """The host independently checks the account and conversation on both sides.
 
     This returns a locator for subsequent detail verification, never a Trace.
@@ -229,7 +229,7 @@ def mounted_activity(page, media, trace, text, *, current):
         if not url.startswith(HOME) or current(trace.thread) is not True or page.url != url:
             return None
         pin = dict(media=media, text=text, message=trace.message, execution=trace.execution)
-        pin["job"] = trace.job
+        pin.update(job=trace.job, requireReply=require_reply)
         link = page.evaluate(_MOUNTED_ACTIVITY, pin)
         if not link or current(trace.thread) is not True or page.url != url:
             return None
@@ -417,3 +417,118 @@ def image_publication(page, trace, text, *, current, video=None):
         return result
     except Exception:
         return None
+
+
+# Only identifiers, held in memory for the duration of this one click.
+_BEFORE_SEND = r"""() => {
+  if (location.origin !== 'https://muse.ai') return null;
+  const ids = new Set(), seen = new Set();
+  const add = id => { if (typeof id==='string' && id) ids.add(id); };
+  for (const row of document.querySelectorAll('[data-message-id]')) add(row.dataset.messageId);
+  for (const el of document.querySelectorAll('[data-message-id] *,button,[role=button]')) {
+    const keys = Object.keys(el).filter(k => k.startsWith('__reactFiber'));
+    if (keys.length !== 1) continue;
+    for (let n=el[keys[0]],i=0;n && i<48;n=n.return,i++) {
+      const {msg,action} = n.memoizedProps || {};
+      if (msg && !seen.has(msg)) {
+        seen.add(msg);
+        add(msg.id);
+        add(msg.rootMessageExecutionId);
+        if (msg.role==='assistant' && typeof msg.content==='string') {
+          for (const id of msg.content.match(/\b[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\b/gi) || [])
+            add(id.toLowerCase());
+        }
+      }
+      if (action?.type !== 'goal') continue;
+      add(action.message_id);
+      for (const step of action.details?.goal_actions || []) add(step.subject_id);
+    }
+    if (ids.size>4096) return null;
+  }
+  return [...ids];
+}"""
+
+
+class SubmissionReview:
+    """Corroborate an independent send response, never discover a job from history."""
+    def __init__(self, observe):
+        self.observe = observe
+        self.before = None
+
+    def subscribe(self, page):
+        subscribe = self.observe(page)
+
+        @contextmanager
+        def watch():
+            with subscribe() as result:
+                def read():
+                    trace = result()
+                    if not self.fresh(trace):
+                        raise AcceptanceUnknown("submission_unknown")
+                    return trace
+
+                def arm():
+                    if self.before is not None or page.url != HOME:
+                        return False
+                    ids = page.evaluate(_BEFORE_SEND)
+                    if not isinstance(ids, list) or page.url != HOME:
+                        return False
+                    self.before = frozenset(ids)
+                    return result.arm() is True
+
+                read.arm = arm
+                yield read
+
+        return watch
+
+    def fresh(self, trace):
+        from muse_composer import Trace
+        return (self.before is not None and isinstance(trace, Trace)
+                and (trace.matches("image") or trace.matches("video"))
+                and len({trace.message, trace.execution, trace.job}) == 3
+                and self.before.isdisjoint((trace.message, trace.execution, trace.job)))
+
+    def confirm(self, page, media, trace, text, active, *, timeout=90):
+        from time import monotonic
+        from muse_worker import _OPEN_ORIGINAL
+
+        if not self.fresh(trace) or not trace.matches(media):
+            self.before = None
+            return False
+        before, self.before = self.before, None
+        deadline = monotonic() + timeout
+        url = page.url
+
+        def current(thread):
+            return (thread == trace.thread and monotonic() < deadline and page.url == url
+                    and not page.is_closed() and url.startswith(HOME))
+
+        def read():
+            return mounted_activity(page, media, trace, text, current=current, require_reply=True)
+
+        first = None
+        opened = False
+        while current(trace.thread) and active() is True:
+            if not opened and page.locator('[role=dialog],dialog[open],[role=alertdialog]').count():
+                return False
+            link = read()
+            if link:
+                identity = (link["goal"], link["call" if media == "image" else "delegate"])
+                if before.intersection(identity) or (first is not None and first != identity):
+                    return False
+                first = identity
+                if media == "image":
+                    return active() is True and read() == link
+                if link["status"] == "success":
+                    if not opened:
+                        if page.evaluate(_OPEN_ORIGINAL, ["detail", link]) is not True:
+                            return False
+                        opened = True
+                    detail = video_detail(page, trace, text, current=current)
+                    if detail:
+                        return (active() is True and read() == link
+                                and video_detail(page, trace, text, current=current) == detail)
+            elif first is not None:
+                return False
+            page.wait_for_timeout(500)
+        return False

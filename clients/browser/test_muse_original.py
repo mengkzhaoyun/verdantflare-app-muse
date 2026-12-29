@@ -57,7 +57,7 @@ class ViewerTests(unittest.TestCase):
 
     def video_steps(self, trace):
         self.page.evaluate("""job => {
-          const d = document.querySelector('button').__reactFiberTest.memoizedProps.action.details;
+          const d = document.querySelector('body > button').__reactFiberTest.memoizedProps.action.details;
           const steps = d.goal_actions;
           for (const [kind,subject_id] of [['subagent_started','child'],['tool_call','call_'+'3'.repeat(32)],
                                             ['subagent_finished','child']]) {
@@ -70,11 +70,73 @@ class ViewerTests(unittest.TestCase):
           reports[0].report = 'video_id '+job;
           reports[2].report = 'workspace/video-projects/'+job+'/original.mp4';
           for (const list of [reports,structuredClone(reports)]) {
-            document.querySelector('div').appendChild(document.createElement('button')).__reactFiberTest =
+            document.querySelector('[role=dialog]').appendChild(document.createElement('button')).__reactFiberTest =
               {memoizedProps:{goalActions:list}};
           }
           window.reports = reports;
         }""", trace.job)
+
+    def submitted_activity(self, media, trace):
+        self.activity(media, trace)
+        if media == "video":
+            self.page.evaluate("""() => {
+              const b=document.querySelector('body > button');
+              b.type='button'; b.innerText='Activity';
+              const dialog=document.createElement('div');
+              dialog.setAttribute('role','dialog');
+              document.body.append(dialog);
+              b.onclick=()=>{dialog.setAttribute('role','dialog');window.openCount++};
+              window.openCount=0;
+            }""")
+            self.video_steps(trace)
+            self.page.evaluate("document.querySelector('[role=dialog]').removeAttribute('role')")
+
+    def test_review_requires_fresh_correlated_response(self):
+        from muse_response import SubmissionReview, _BEFORE_SEND
+        trace = Trace("thread", "00000000-0000-4000-8000-000000000001",
+                      "00000000-0000-4000-8000-000000000002", "call_"+"1"*32)
+        self.page.evaluate("document.body.replaceChildren()")
+        self.submitted_activity("image", trace)
+        review = SubmissionReview(None)
+
+        def confirm(value=trace, active=lambda: True):
+            return review.confirm(self.page, "image", value, self.prompt, active, timeout=0.3)
+
+        self.assertFalse(confirm())
+        self.page.evaluate("document.body.append(document.createElement('dialog'))")
+        review.before = frozenset()
+        self.page.evaluate("document.querySelector('dialog').showModal()")
+        self.assertFalse(confirm())
+        self.page.evaluate("document.querySelector('dialog').close()")
+        review.before = frozenset(self.page.evaluate(_BEFORE_SEND))
+        self.assertFalse(confirm())
+        review.before = frozenset()
+        self.assertFalse(confirm(Trace(trace.thread, trace.message, trace.execution, "call_"+"9"*32)))
+        review.before = frozenset()
+        checks = iter([True, False])
+        self.assertFalse(confirm(active=lambda: next(checks)))
+        review.before = frozenset()
+        self.assertTrue(confirm())
+        self.assertFalse(confirm())
+
+    def test_review_requires_video_reply_and_matching_report(self):
+        from muse_response import SubmissionReview, _BEFORE_SEND
+        trace = Trace("thread", "00000000-0000-4000-8000-000000000001",
+                      "00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000003")
+        for change in ("reply", "report", "delegate", "valid"):
+            with self.subTest(change=change):
+                self.page.evaluate("document.body.replaceChildren()")
+                self.submitted_activity("video", trace)
+                self.assertIn(trace.job, self.page.evaluate(_BEFORE_SEND))
+                if change == "reply":
+                    self.page.evaluate("document.querySelectorAll('section')[1].remove()")
+                if change == "report":
+                    self.page.evaluate("reports[0].report='video_id 00000000-0000-4000-8000-000000000009'")
+                review = SubmissionReview(None)
+                review.before = frozenset(["call_"+"2"*32] if change == "delegate" else [])
+                self.assertEqual(review.confirm(self.page, "video", trace, self.prompt, lambda: True,
+                                                timeout=1), change == "valid")
+                self.assertEqual(self.page.evaluate("openCount"), int(change in ("report", "valid")))
 
     def test_video_detail_consensus(self):
         trace = Trace("thread", "00000000-0000-4000-8000-000000000001",

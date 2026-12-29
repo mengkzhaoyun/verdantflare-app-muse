@@ -180,8 +180,10 @@ def serve_submission(owner, source, sink, *, load, observe):
     path = _receipt_file(owner, media, task.binding())
     if path.is_symlink() or path.exists():
         raise ComposerStopped("already_attempted")
+    from muse_response import SubmissionReview
+    review = SubmissionReview(observe)
     dispatch_task(owner, task, reload_task=reload_task, render=render_message,
-                  observe=observe, stream=DesktopStream(source, sink, binary=True))
+                  observe=review.subscribe, stream=DesktopStream(source, sink, binary=True), review=review)
 
 
 def render_message(task):
@@ -238,7 +240,7 @@ def dispatch_stored(owner, journal, store, *, media, scope, account, task_id, ob
 
 
 def dispatch_task(owner, task, *, reload_task, render, observe, stream,
-                  attachments=(), verify_files=None):
+                  attachments=(), verify_files=None, review=None):
     """Use a validated ProjectTask and host-supplied renderer, never MCP input.
 
     Only the final event needs no acknowledgement. The caller closes the private
@@ -292,7 +294,11 @@ def dispatch_task(owner, task, *, reload_task, render, observe, stream,
                 and stream.exchange([proof, "claim", digest, *expected]) is True)
 
     def pin(trace):
+        # Keep the independent response even if page verification is interrupted.
+        # The ledger does not receive a pin until both sources agree.
         _save_receipt(owner, task.media, binding, message, proof, trace)
+        if review is not None and not review.confirm(sender.page, task.media, trace, message, sender.check):
+            return False
         return stream.exchange([proof, "pin", trace.thread, trace.message, trace.execution, trace.job])
 
     with managed_session(owner, scope_id, media=task.media, claim=claim, pin=pin,

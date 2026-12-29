@@ -62,8 +62,17 @@ def run(pw, root, media):
             page.evaluate("""media => send.addEventListener('click', () => {
               fetch('/__offline__', {method:'POST', body:JSON.stringify({media,message:field.value})});
             }, true)""", media)
+            def decode(res):
+                if recovering:
+                    from test_muse_original import ViewerTests
+                    history = ViewerTests()
+                    history.page = page
+                    history.prompt = payload["message"]
+                    history.submitted_activity(media, trace)
+                return Trace(**res.json())
+
             return observe_submission(page, lambda req: req.url == endpoint and req.post_data_json == payload,
-                                      lambda res: Trace(**res.json()), timeout=3000)
+                                      decode, timeout=3000)
         return subscribe
 
     recovering = len(sys.argv) == 6 and sys.argv[5] == "recover"
