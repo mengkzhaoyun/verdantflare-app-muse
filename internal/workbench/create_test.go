@@ -141,7 +141,8 @@ func testManagedCreate(t *testing.T, target core.Media) {
 			var reading atomic.Bool
 			project := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var body map[string]any
-				if r.Method != "POST" || r.URL.RequestURI() != "/internal/v1/project/open" ||
+				quote := r.URL.RequestURI() == "/internal/v1/project/budget_access" && os.Getenv("MUSE_TEST_SKILL_CREATE") == "1"
+				if r.Method != "POST" || (!quote && r.URL.RequestURI() != "/internal/v1/project/open") ||
 					r.Header.Get("Authorization") != "Bearer "+projectToken || r.Header.Get("X-Organization-Id") != sc.Org ||
 					r.Header.Get("X-Request-Id") == "" || json.NewDecoder(r.Body).Decode(&body) != nil ||
 					body["project_id"] != sc.Project ||
@@ -156,6 +157,11 @@ func testManagedCreate(t *testing.T, target core.Media) {
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
+				if quote {
+					w.Header().Set("X-Request-Id", r.Header.Get("X-Request-Id"))
+					io.WriteString(w, `{"tool":"project.open","estimated_at":"2026-12-30T00:00:00Z","status":"free","basis":{"operation":"open","count":1,"require_write":true},"items":[],"points":null,"reason":null}`)
+					return
+				}
 				io.WriteString(w, "{}")
 			}))
 			defer project.Close()
@@ -238,9 +244,22 @@ func testManagedCreate(t *testing.T, target core.Media) {
 			}
 			defer server.Close()
 			var first string
-			for range 2 {
+			for n := range 2 {
 				var task string
-				check(t, run(ctx, "create", map[string]string{"origin": server.URL, "token": token, "account": account}, &task))
+				mode := "create"
+				if os.Getenv("MUSE_TEST_SKILL_CREATE") == "1" && (chain || target == "text-video") {
+					mode = "skill-create"
+					if n == 1 {
+						mode = "skill-read"
+						reading.Store(true)
+					}
+				}
+				before := projectCalls.Load()
+				check(t, run(ctx, mode, map[string]string{"origin": server.URL, "token": token, "account": account}, &task))
+				if mode == "skill-read" && projectCalls.Load() != before+2 {
+					t.Fatal("expected two authorized status reads", projectCalls.Load()-before)
+				}
+				reading.Store(false)
 				if task == "" || first != "" && task != first {
 					t.Fatal("changed domain task")
 				}

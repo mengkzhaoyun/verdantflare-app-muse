@@ -402,7 +402,9 @@ async def authenticated_create():
     headers = {"Authorization": "Bearer " + bearer, "X-Organization-Id": org,
                "X-User-Id": user, "Accept": "application/json, text/event-stream"}
     with patch.dict(os.environ, env), server._muse_creation():
-        assert (await server.mcp.call_tool(media + ".create", args)).is_error
+        # Recovery exercises only status requests, including the project service.
+        if mode != "skill-read":
+            assert (await server.mcp.call_tool(media + ".create", args)).is_error
         async with server.mcp.session_manager.run(), httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=server.app), base_url="http://localhost:8000") as client:
             async def invoke(tool, identity=headers, **changes):
@@ -414,6 +416,9 @@ async def authenticated_create():
                     return {"isError": True}
                 assert response.status_code == 200, response.status_code
                 return response.json()["result"]
+            if mode in ("skill-create", "skill-read"):
+                from atomic_create import exercise
+                return await exercise(client, headers, media, args, Path(work), mode)
             for invalid in (dict(headers, Authorization="Bearer invalid"),
                             dict(headers, **{"X-User-Id":"other"}),
                             [*headers.items(), ("X-Organization-Id", org)]):
@@ -451,10 +456,11 @@ try:
         version = cfg.get("version") or "vfa1_11111111-1111-7111-8111-111111111111"
         ref = dict(artifact_id=version, purpose="first_frame")
         args["references"] = dict(images=[ref])
-        with patch.object(server.mcp, "muse_execution_policy", allowed, create=True), server._muse_creation():
-            assert call().is_error
+        if mode != "skill-read":
+            with patch.object(server.mcp, "muse_execution_policy", allowed, create=True), server._muse_creation():
+                assert call().is_error
         os.environ.update(MUSE_IMAGE_FRAME_ORIGIN=cfg["frame"], MUSE_IMAGE_FRAME_TOKEN=cfg["frame_token"])
-    if os.getenv("MUSE_TEST_MCP_HTTP") == "1":
+    if mode in ("skill-create", "skill-read") or os.getenv("MUSE_TEST_MCP_HTTP") == "1":
         task = asyncio.run(authenticated_create())
         assert not hasattr(server.mcp, "muse_host") and not hasattr(server.mcp, "muse_execution_policy")
         assert call().is_error
