@@ -189,16 +189,19 @@ class Composer:
             # Subscribe first. The observer must bind a new receipt to this
             # submission. A cleared text box is never proof of acceptance.
             with self.observe() as receipt:
-                self._guard(url)
-                if not files:
-                    self._check_empty(box, upload)
-                if files and verify_files(box, attachments) is not True:
-                    raise ComposerStopped("attachment_mismatch")
-                if (field.input_value(timeout=1500) != text or send.count() != 1 or
-                        not send.evaluate("(n,b) => n === b", button) or
-                        box.get_by_text(_PAYMENT).filter(visible=True).count()):
-                    raise ComposerStopped("composer_changed")
-                self._guard(url)
+                # Check the draft on both passes. The final permission check
+                # can involve network I/O while the page is still changing.
+                for _ in range(2):
+                    self._guard(url)
+                    if files:
+                        if verify_files(box, attachments) is not True:
+                            raise ComposerStopped("attachment_mismatch")
+                    else:
+                        self._check_empty(box, upload)
+                    if (page.url != url or field.input_value(timeout=1500) != text or
+                            send.count() != 1 or not send.evaluate("(n,b) => n === b && !n.disabled", button)
+                            or box.get_by_text(_PAYMENT).filter(visible=True).count()):
+                        raise ComposerStopped("composer_changed")
                 arm = getattr(receipt, "arm", None)
                 if arm is not None and arm() is not True:
                     raise ComposerStopped("ambiguous_request")

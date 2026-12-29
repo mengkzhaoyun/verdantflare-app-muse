@@ -114,6 +114,32 @@ class BrowserSenderTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate("submissions"), 0)
         self.assertEqual(self.pinned, [])
 
+    def test_draft_changed_during_last_permission_check(self):
+        for change in ("field.value='changed'", "const img=new Image(24,24);send.parentElement.append(img)",
+                       "send.replaceWith(send.cloneNode(true))", "send.parentElement.append('积分')"):
+            with self.subTest(change=change):
+                self.page.goto("https://muse.ai/")
+                self.claims = 0
+                checks = 0
+
+                @contextmanager
+                def observe():
+                    def check():
+                        nonlocal checks
+                        checks += 1
+                        if checks == 2:
+                            self.page.evaluate("() => { " + change + " }")
+                        return True
+                    sender.check = check
+                    yield lambda: self.receipt
+
+                sender = self.sender(observe)
+                with self.assertRaises(ComposerStopped):
+                    sender.send_once("test")
+                self.assertEqual(checks, 2)
+                self.assertEqual(self.page.evaluate("submissions"), 0)
+                self.assertEqual(self.pinned, [])
+
     def test_single_image_message(self):
         sender = self.sender()
         self.assertEqual(sender.send_once("生成一张雪山风景图"), self.receipt)

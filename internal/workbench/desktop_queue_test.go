@@ -93,6 +93,8 @@ func testManagedDesktopQueue(t *testing.T, recoverMissing bool) {
 			}
 			enabled, opens := false, 0
 			stopOnOpen, changeGrant := false, false
+			var onOpen func()
+			projectAllowed := true
 			var rejected bytes.Buffer
 			var process *exec.Cmd
 			declaration := channel.DesktopDeclaration{ID: "test." + string(media), Media: media, Model: model, Operation: string(media) + ".generate", State: "enabled"}
@@ -111,14 +113,14 @@ func testManagedDesktopQueue(t *testing.T, recoverMissing bool) {
 					return enabled && p.Media == media && m == model && op == string(media)+".generate"
 				},
 				Lookup: func(_ context.Context, p channel.Principal, id string) (channel.ProjectTask, error) {
-					if p.Scope != sc || p.Media != media || id != task.Intent.Task {
+					if !projectAllowed || p.Scope != sc || p.Media != media || id != task.Intent.Task {
 						return channel.ProjectTask{}, core.ErrAccess
 					}
 					return task, nil
 				},
 				Open: func(ctx context.Context, r core.Request) (io.ReadWriteCloser, []byte, []core.ReferenceData, error) {
 					if stopOnOpen {
-						enabled = false
+						onOpen()
 						payload, _ := json.Marshal([]string{proof, "check"})
 						return desktopProcess{io.NopCloser(bytes.NewReader(append(payload, '\n'))), writerCloser{&rejected}}, nil, nil, nil
 					}
@@ -279,10 +281,21 @@ func testManagedDesktopQueue(t *testing.T, recoverMissing bool) {
 			if err = q.DispatchNext(ctx); err != core.ErrAccess || opens != 0 {
 				t.Fatal("unexpected handoff", err)
 			}
-			enabled, stopOnOpen = true, true
-			if err = q.DispatchNext(ctx); err != core.ErrAccess || rejected.Len() != 0 {
-				t.Fatal("closed operation acknowledged", err)
+			stopOnOpen = true
+			for _, change := range []func(){
+				func() { enabled = false },
+				func() { projectAllowed = false },
+				func() { task.Intent.Digest = strings.Repeat("a", 64) },
+				func() { task.Scope.User = "other" },
+			} {
+				enabled, projectAllowed = true, true
+				task.Intent.Digest, task.Scope.User = original, sc.User
+				onOpen = change
+				if err = q.DispatchNext(ctx); err != core.ErrAccess || rejected.Len() != 0 {
+					t.Fatal("changed authorization or task acknowledged", err)
+				}
 			}
+			task.Scope.User = sc.User
 			enabled, stopOnOpen = true, false
 			err = q.DispatchNext(ctx)
 			if os.Getenv("MUSE_BROWSER_TEST") == "1" {

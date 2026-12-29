@@ -162,7 +162,22 @@ func (q *DesktopQueue) DispatchNext(ctx context.Context) error {
 	if pipe == nil {
 		return core.ErrInvalid
 	}
-	guarded := desktopPipe{pipe, func() bool { return q.admit(p, r) }}
+	// Opening a browser and uploading a frame can outlive the project's
+	// write permission. Re-resolve from the host, never the admission snapshot.
+	resolve := DomainResolver(q.host.Lookup, q.host.Frame)
+	guarded := desktopPipe{pipe, func() bool {
+		if ctx.Err() != nil || !q.admit(p, r) {
+			return false
+		}
+		fresh := r
+		fresh.Source, fresh.Import = nil, nil
+		var err error
+		fresh.Source, fresh.Import, err = resolve(ctx, fresh)
+		if err != nil || !current.Matches(fresh) {
+			return false
+		}
+		return q.admit(p, r) && q.store.CheckAccess(ctx, current.Binding(q.scope)) == nil && ctx.Err() == nil
+	}}
 	return q.store.DispatchDesktop(ctx, r, data, refs, guarded)
 }
 
