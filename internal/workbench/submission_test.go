@@ -119,6 +119,16 @@ func TestSubmissionSession(t *testing.T) {
 	if step(ctx) != core.ErrMissing {
 		t.Fatal("failed to restore session")
 	}
+	cfg.Discovery = &channel.Discovery{Endpoint: "https://etcd.verdantflare-station.svc.cluster.local:2379", ScopeID: "scope", Username: "reader", Password: key("h")}
+	if _, _, e := build(); e == nil {
+		t.Fatal("ambiguous installation")
+	}
+	cfg.Registration = nil
+	cfg.Discovery.Password = cfg.Frame.Token
+	if _, _, e := build(); e == nil {
+		t.Fatal("frame token reused for discovery")
+	}
+	cfg.Discovery.Password = key("h")
 	_, next, e := build()
 	check(t, e)
 	if next(ctx) != core.ErrAccess {

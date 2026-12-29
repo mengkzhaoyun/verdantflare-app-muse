@@ -63,6 +63,12 @@ func (q *DesktopQueue) declarations(p Principal) []DesktopDeclaration {
 	return result
 }
 
+// ReadDirectory deliberately has no admission, dispatch or browser callbacks.
+func ReadDirectory(ctx context.Context, store *core.Store, sc core.Scope, account string, p Principal, read func(Principal) DesktopRegistration) ([]DesktopEntry, error) {
+	q := DesktopQueue{store: store, scope: sc, host: DesktopHost{Account: account, Registration: read}}
+	return q.Directory(ctx, p)
+}
+
 // Directory projects only the authenticated medium. The public model list
 // remains read-only through the separate real-generation acceptance step.
 func (q *DesktopQueue) Directory(ctx context.Context, p Principal) ([]DesktopEntry, error) {

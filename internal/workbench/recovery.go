@@ -16,8 +16,9 @@ import (
 
 // Recovery is deliberately independent of submission and catalog registration.
 type RecoveryConfig struct {
-	Account string
-	Readers map[core.Media]channel.TextReaderBinding
+	Account   string
+	Readers   map[core.Media]channel.TextReaderBinding
+	Discovery *channel.Discovery
 }
 
 type recoverySession struct {
@@ -29,17 +30,21 @@ type recoverySession struct {
 }
 
 type desktopRecovery struct {
-	attach  func(context.Context, *recoverySession, string) error
-	account string
-	lookup  func(context.Context, channel.Principal, string) (channel.ProjectTask, error)
-	session atomic.Pointer[recoverySession]
-	busy    sync.Mutex
+	attach       func(context.Context, *recoverySession, string) error
+	registration func(channel.Principal) channel.DesktopRegistration
+	account      string
+	lookup       func(context.Context, channel.Principal, string) (channel.ProjectTask, error)
+	session      atomic.Pointer[recoverySession]
+	busy         sync.Mutex
 }
 
 // ManagedWithRecovery enables only the private Studio management operation.
 // There is no route on the MCP execution listener or the local workbench.
 func ManagedWithRecovery(db *core.Store, sc core.Scope, c Credentials, imageBudget, videoBudget string, cfg RecoveryConfig) (http.Handler, http.Handler, error) {
-	socket := desktopSocket()
+	return managedRecovery(db, sc, c, imageBudget, videoBudget, cfg, desktopSocket())
+}
+
+func managedRecovery(db *core.Store, sc core.Scope, c Credentials, imageBudget, videoBudget string, cfg RecoveryConfig, socket string) (http.Handler, http.Handler, error) {
 	if socket == "" {
 		return nil, nil, core.ErrInvalid
 	}
@@ -54,7 +59,13 @@ func ManagedWithRecovery(db *core.Store, sc core.Scope, c Credentials, imageBudg
 	if err != nil {
 		return nil, nil, err
 	}
-	return managedHandlers(db, sc, c, imageBudget, videoBudget, nil, socket, &desktopRecovery{account: cfg.Account, lookup: lookup})
+	d := &desktopRecovery{account: cfg.Account, lookup: lookup}
+	if cfg.Discovery != nil {
+		if err := d.bindDiscovery(sc, cfg, c.Management, c.Image, c.Video, imageBudget, videoBudget); err != nil {
+			return nil, nil, err
+		}
+	}
+	return managedHandlers(db, sc, c, imageBudget, videoBudget, nil, socket, d)
 }
 
 func (d *desktopRecovery) verified(ctx context.Context, db *core.Store, sc core.Scope, id, proof, socket string) {
@@ -145,4 +156,34 @@ func idleRevision(ctx context.Context, client *http.Client, payload []byte, veri
 		return "", http.StatusConflict
 	}
 	return current.Revision, http.StatusOK
+}
+
+func (d *desktopRecovery) bindDiscovery(sc core.Scope, cfg RecoveryConfig, keys ...string) error {
+	for _, k := range keys {
+		if k == cfg.Discovery.Password {
+			return core.ErrInvalid
+		}
+	}
+	read, err := cfg.Discovery.Registration(sc, studioVersion)
+	if err != nil {
+		return err
+	}
+	allowed := map[core.Media]bool{}
+	for media, b := range cfg.Readers {
+		if b.Token == cfg.Discovery.Password {
+			return core.ErrInvalid
+		}
+		allowed[media] = true
+	}
+	d.registration = func(p channel.Principal) channel.DesktopRegistration {
+		s := d.session.Load()
+		if s != nil && allowed[p.Media] {
+			snapshot := read(p)
+			if d.session.Load() == s {
+				return snapshot
+			}
+		}
+		return channel.DesktopRegistration{}
+	}
+	return nil
 }

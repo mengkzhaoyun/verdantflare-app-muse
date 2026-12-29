@@ -73,14 +73,14 @@ func managedHandlers(db *core.Store, sc core.Scope, c Credentials, imageBudget, 
 		}
 		ui.ServeHTTP(w, r)
 	})
-	execution, err = executionRoutes(db, sc, c, imageBudget, videoBudget, queue)
+	execution, err = executionRoutes(db, sc, c, imageBudget, videoBudget, queue, recovery)
 	if err != nil {
 		return nil, nil, err
 	}
 	return management, execution, nil
 }
 
-func executionRoutes(db *core.Store, sc core.Scope, c Credentials, imageBudget, videoBudget string, queue *channel.DesktopQueue) (http.Handler, error) {
+func executionRoutes(db *core.Store, sc core.Scope, c Credentials, imageBudget, videoBudget string, queue *channel.DesktopQueue, recovery *desktopRecovery) (http.Handler, error) {
 	handler := domainHandler(db, sc, c, imageBudget, videoBudget)
 	if queue != nil {
 		if err := queue.Attach(&handler, sc); err != nil {
@@ -108,7 +108,12 @@ func executionRoutes(db *core.Store, sc core.Scope, c Credentials, imageBudget, 
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		entries, err := queue.Directory(r.Context(), p)
+		var entries []channel.DesktopEntry
+		if queue == nil && recovery != nil && recovery.registration != nil {
+			entries, err = channel.ReadDirectory(r.Context(), db, sc, recovery.account, p, recovery.registration)
+		} else {
+			entries, err = queue.Directory(r.Context(), p)
+		}
 		if err != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return

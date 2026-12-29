@@ -82,7 +82,7 @@ func ManagedWithSubmission(db *core.Store, sc core.Scope, c Credentials, ib, vb 
 }
 
 func managedSubmission(db *core.Store, sc core.Scope, c Credentials, ib, vb string, cfg SubmissionConfig, socket string) (http.Handler, http.Handler, func(context.Context) error, error) {
-	if !filepath.IsAbs(socket) || cfg.Registration == nil || cfg.Allowed == nil {
+	if !filepath.IsAbs(socket) || (cfg.Registration == nil) == (cfg.Discovery == nil) || cfg.Allowed == nil {
 		return nil, nil, nil, core.ErrInvalid
 	}
 	history, err := channel.NewTextLookup(sc, cfg.Account, cfg.Readers)
@@ -111,6 +111,12 @@ func managedSubmission(db *core.Store, sc core.Scope, c Credentials, ib, vb stri
 		}
 	}
 	d := &desktopRecovery{account: cfg.Account, lookup: history}
+	if cfg.Discovery != nil {
+		if err := d.bindDiscovery(sc, cfg.RecoveryConfig, c.Management, c.Image, c.Video, ib, vb, cfg.Frame.Token); err != nil {
+			return nil, nil, nil, err
+		}
+		host.Registration = d.registration
+	}
 	client, scope := desktopClient(sc, socket)
 	payload, _ := json.Marshal(map[string]string{"scope": scope})
 	d.attach = func(ctx context.Context, s *recoverySession, proof string) error {
@@ -130,7 +136,7 @@ func managedSubmission(db *core.Store, sc core.Scope, c Credentials, ib, vb stri
 		if e != nil {
 			return e
 		}
-		api, e := executionRoutes(db, sc, c, ib, vb, q)
+		api, e := executionRoutes(db, sc, c, ib, vb, q, nil)
 		if e != nil {
 			return e
 		}
