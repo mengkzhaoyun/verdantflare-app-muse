@@ -390,6 +390,25 @@ class Controller:
         self.scope = scope
         folder = self.root / scope
         self.expire()
+        if action == "installation":
+            # Private read-only check. Never navigate or renew takeover, and
+            # never hand off a cached proof after the visible owner changed.
+            if (not self.session or self.state != "verified" or not self.checked
+                    or not self.online or not self.proof or folder.is_symlink()):
+                return 403, {}
+            try:
+                if not self.probe():
+                    return 403, {}
+                verifier = Controller(self.root, self.viewer, self.probe)
+                proof = verifier.observe("installation", folder)
+                if (not proof or not hmac.compare_digest(proof, self.proof)
+                        or not self.viewer.running() or time.monotonic() - self.last > 900):
+                    return 403, {}
+            except Exception:
+                return 403, {}
+            return 200, dict(open=True, state="verified", proxy=True, checked_at=self.checked,
+                             session_id=self.session, revision=self.revision,
+                             verification_id=self.verification_id, account_proof=proof)
         if action != "status":
             if data.get("revision") != self.revision or data.get("session_id") != self.session:
                 return 409, {}

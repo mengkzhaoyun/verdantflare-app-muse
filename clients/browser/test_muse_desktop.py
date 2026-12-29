@@ -88,6 +88,35 @@ class DesktopTests(unittest.TestCase):
         self.ctrl.sender_operations = ()
         self.assertNotIn("sender_operations", self.call("status"))
 
+    def test_installation_rechecks_owner_without_navigation_or_session_renewal(self):
+        self.call("open")
+        self.call("check")
+        self.call("installation", 403)
+        verified = self.call("confirm")
+        last = self.ctrl.last
+        self.viewer.address.reset_mock()
+        proof = self.call("installation")
+        self.viewer.address.assert_called_once_with(navigate=False)
+        self.assertEqual(proof["account_proof"], verified["account_proof"])
+        self.assertNotIn("email", proof)
+        self.probe.return_value = False
+        self.call("installation", 403)
+        self.probe.return_value = True
+        for changed in ("other@example.invalid", None):
+            self.viewer.address.return_value = changed
+            self.call("installation", 403)
+        self.viewer.address.return_value = "sample@example.invalid"
+        binding = next(self.root.rglob("binding.json"))
+        binding.write_text("{}")
+        self.call("installation", 403)
+        self.assertEqual(binding.read_text(), "{}")
+        self.assertEqual(self.ctrl.last, last)
+        self.assertEqual(self.ctrl.revision, verified["revision"])
+        self.assertEqual(self.ctrl.session, verified["session_id"])
+        self.viewer.stop.assert_not_called()
+        self.call("close")
+        self.call("installation", 403)
+
     def test_owner_email_is_complete_and_memory_only(self):
         email = "Sample+Owner@example.invalid"
         self.viewer.address.return_value = email

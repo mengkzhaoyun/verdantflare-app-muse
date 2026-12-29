@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -89,6 +90,24 @@ func TestBoundMediaAdministration(t *testing.T) {
 			t.Fatal(err)
 		}
 		return v
+	}
+	// A desktop status response may still carry a cached proof when the
+	// persistent binding has gone missing since the last user check.
+	_, scope := desktopClient(sc, socket)
+	binding := filepath.Join(root, scope, "binding.json")
+	if err := os.Rename(binding, binding+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := resolve(""); err == nil || got != "" {
+		t.Error("exported stale installation account")
+	}
+	for _, media := range []core.Media{core.Image, core.Video} {
+		if grant(media, "enable") == nil || epoch(media) != 0 {
+			t.Error("granted from stale status", media)
+		}
+	}
+	if err := os.Rename(binding+".saved", binding); err != nil {
+		t.Fatal(err)
 	}
 	if grant("both", "enable") == nil || grant(core.Video, "on") == nil || epoch(core.Image) != 0 || epoch(core.Video) != 0 {
 		t.Fatal("implicit grant")

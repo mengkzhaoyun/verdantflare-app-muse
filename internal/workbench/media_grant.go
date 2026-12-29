@@ -48,7 +48,7 @@ func verifiedInstallationAccount(ctx context.Context, db *core.Store, sc core.Sc
 	}
 	client, scope := desktopClient(sc, socket)
 	data, _ := json.Marshal(map[string]string{"scope": scope})
-	req, err := http.NewRequestWithContext(ctx, "POST", "http://controller/status", bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://controller/installation", bytes.NewReader(data))
 	if err != nil {
 		return "", core.ErrAccess
 	}
