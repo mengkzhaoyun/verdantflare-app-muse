@@ -165,3 +165,36 @@ func (q *DesktopQueue) DispatchNext(ctx context.Context) error {
 	guarded := desktopPipe{pipe, func() bool { return q.admit(p, r) }}
 	return q.store.DispatchDesktop(ctx, r, data, refs, guarded)
 }
+
+// Collect is an explicit, read-only browser operation, independent of new
+// admission. It shares the desktop lock with dispatch and never opens a sender.
+func (q *DesktopQueue) Collect(ctx context.Context, media core.Media, taskID, key string, reader core.DesktopReader) error {
+	if !q.busy.TryLock() {
+		return core.ErrBusy
+	}
+	defer q.busy.Unlock()
+	c, err := q.store.ByKey(ctx, q.scope, key)
+	if err != nil {
+		return err
+	}
+	if c.Account != q.host.Account || c.Media != media {
+		return core.ErrAccess
+	}
+	if err = q.store.CheckAccess(ctx, c.Binding(q.scope)); err != nil {
+		return err
+	}
+	p := Principal{Scope: q.scope, Media: media}
+	task, err := q.host.Lookup(ctx, p, taskID)
+	if err != nil {
+		return err
+	}
+	sc := task.Scope
+	if task.Media != media || sc.Org != q.scope.Org || sc.User != q.scope.User || sc.Project != q.scope.Project {
+		return core.ErrAccess
+	}
+	r := task.Intent.request(p)
+	if task.Intent.Version != 1 || r.Key != key || r.DomainTask != taskID || r.Account != c.Account {
+		return core.ErrConflict
+	}
+	return q.store.CollectDesktop(ctx, r, reader)
+}

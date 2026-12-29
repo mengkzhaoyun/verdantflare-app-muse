@@ -256,6 +256,45 @@ func TestManagedDesktopQueue(t *testing.T) {
 				if q.DispatchNext(ctx) != core.ErrBusy || opens != 1 {
 					t.Fatal("duplicate browser")
 				}
+				if root := os.Getenv("MUSE_LOCAL_FIXTURES"); root != "" {
+					enabled = false
+					call, e := db.ByKey(ctx, sc, "composer")
+					check(t, e)
+					file, mime := "I5-iceland.webp", "image/webp"
+					if media == core.Video {
+						file, mime = "V4-iceland-original.mp4", "video/mp4"
+					}
+					data, e := os.ReadFile(filepath.Join(root, file))
+					check(t, e)
+					trace := core.WebsiteTrace{Thread: "thread", Message: "00000000-0000-4000-8000-000000000001", Execution: "00000000-0000-4000-8000-000000000002", Job: call.Job}
+					reader := &offlineOriginal{data: data, mime: mime}
+					collect := func() error { return q.Collect(ctx, media, task.Intent.Task, call.Key, reader) }
+					reader.seen = core.DesktopEvidence{Proof: strings.Repeat("1", 64), Trace: trace}
+					if collect() != core.ErrAccess {
+						t.Fatal("foreign owner")
+					}
+					reader.seen.Proof = proof
+					reader.seen.Trace.Message = trace.Execution
+					if collect() != core.ErrConflict || reader.fetches != 0 {
+						t.Fatal("wrong message")
+					}
+					reader.seen.Trace = trace
+					reader.replace = true
+					if collect() != core.ErrConflict || reader.fetches != 1 {
+						t.Fatal("wrong execution")
+					}
+					path := "/v1/calls/" + call.ID + "/result"
+					request("GET", path, token, nil, 409)
+					q, e = channel.NewDesktopQueue(ctx, db, sc, proof, host)
+					check(t, e)
+					reader.replace = false
+					check(t, collect())
+					check(t, collect())
+					if opens != 1 || reader.lookups != 4 || reader.fetches != 2 || request("GET", path, token, nil, 200) != string(data) {
+						t.Fatal("original not recovered exactly once")
+					}
+					enabled = true
+				}
 			} else if err != core.ErrBusy || opens != 1 {
 				t.Fatal("unexpected open", err)
 			}
@@ -268,4 +307,26 @@ func TestManagedDesktopQueue(t *testing.T) {
 			request("POST", "/v1/calls", token, body, 404)
 		})
 	}
+}
+
+type offlineOriginal struct {
+	seen             core.DesktopEvidence
+	mime             string
+	data             []byte
+	replace          bool
+	lookups, fetches int
+}
+
+func (o *offlineOriginal) InspectOriginals(_ context.Context, job core.WebsiteJob) (core.DesktopEvidence, core.WebsiteReceipt, error) {
+	o.lookups++
+	meta := core.Original{MIME: o.mime, Size: int64(len(o.data)), SHA256: fmt.Sprintf("%x", sha256.Sum256(o.data))}
+	return o.seen, core.WebsiteReceipt{WebsiteJob: job, State: core.Succeeded, Outputs: []core.Original{meta}}, nil
+}
+func (o *offlineOriginal) ReadOriginal(_ context.Context, _ core.WebsiteJob, slot int) (core.DesktopEvidence, int, []byte, error) {
+	o.fetches++
+	seen := o.seen
+	if o.replace {
+		seen.Trace.Execution = seen.Trace.Message
+	}
+	return seen, slot, o.data, nil
 }
