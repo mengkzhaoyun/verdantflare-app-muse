@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"github.com/verdantflarehub/verdantflare-app-muse/internal/channel"
 	"github.com/verdantflarehub/verdantflare-app-muse/internal/core"
@@ -10,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strconv"
 	"time"
 )
 
@@ -42,13 +45,25 @@ func serveManaged(ctx context.Context, db *core.Store, sc core.Scope) error {
 		return errors.New("management listener unavailable")
 	}
 	defer ui.Close()
-	done := make(chan error, 2)
+	orders, err := orderListener(host)
+	if err != nil {
+		return errors.New("invalid order listener configuration")
+	}
+	var orderAPI http.Handler
+	if orders != nil {
+		defer orders.Close()
+		execution, orderAPI = workbench.SplitOrderTransport(execution)
+	}
+	done := make(chan error, 3)
 	start := func(l net.Listener, h http.Handler) *http.Server {
 		s := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second}
 		go func() { done <- s.Serve(l) }()
 		return s
 	}
-	a, b := start(api, execution), start(ui, management)
+	servers := []*http.Server{start(api, execution), start(ui, management)}
+	if orders != nil {
+		servers = append(servers, start(orders, orderAPI))
+	}
 	if publisher != nil {
 		run, stop := context.WithCancel(ctx)
 		stopped := make(chan struct{})
@@ -68,13 +83,32 @@ func serveManaged(ctx context.Context, db *core.Store, sc core.Scope) error {
 	}
 	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	for _, s := range []*http.Server{a, b} {
+	for _, s := range servers {
 		if s.Shutdown(shutdown) != nil {
 			s.Close()
 			err = errors.New("shutdown timeout")
 		}
 	}
 	return err
+}
+
+func orderListener(host string) (net.Listener, error) {
+	port := os.Getenv("MUSE_ORDER_TLS_PORT")
+	cert, key := os.Getenv("MUSE_ORDER_TLS_CERT"), os.Getenv("MUSE_ORDER_TLS_KEY")
+	if port == "" && cert == "" && key == "" {
+		return nil, nil
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 || strconv.FormatUint(n, 10) != port || !filepath.IsAbs(cert) || !filepath.IsAbs(key) || cert == key {
+		return nil, core.ErrInvalid
+	}
+	pair, err := tls.LoadX509KeyPair(cert, key)
+	if err != nil {
+		return nil, core.ErrInvalid
+	}
+	return tls.Listen("tcp4", net.JoinHostPort(host, port), &tls.Config{
+		MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair},
+	})
 }
 
 func managedRoutes(db *core.Store, sc core.Scope) (http.Handler, http.Handler, error) {

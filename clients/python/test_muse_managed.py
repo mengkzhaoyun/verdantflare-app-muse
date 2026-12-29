@@ -6,6 +6,20 @@ from muse_project import ProjectScope
 
 
 class ManagedTest(unittest.TestCase):
+    def test_order_trust_rejects_plaintext_and_invalid_roots(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        base = dict(media="image", token="x"*32, scope=ProjectScope("org", "owner", "project", "rev"))
+        with TemporaryDirectory() as root, patch("muse_managed.httpx.Client") as client:
+            bad = Path(root) / "bad.pem"
+            bad.write_bytes(b"broken")
+            for origin, ca in (("https://private", "relative.pem"), ("https://private", str(bad)),
+                               ("http://127.0.0.1", str(bad)), ("https://private", str(bad)+".missing")):
+                with patch.dict("os.environ", MUSE_ORDER_CA_FILE=ca), self.assertRaises((ValueError, OSError)):
+                    with managed_reader(origin=origin, **base):
+                        self.fail("unexpected client")
+            client.assert_not_called()
+
     def test_submission_checks_host_before_read_and_again_before_post(self):
         cfg = dict(origin="https://muse.internal", media="image", token="x" * 32,
                    scope=ProjectScope("org", "owner", "project", "rev"), task="task", account="account")

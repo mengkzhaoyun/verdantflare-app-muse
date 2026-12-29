@@ -1,6 +1,8 @@
 """Access Muse orders using the host's service binding, never prompt fields."""
 from contextlib import contextmanager
+import os
 import re
+import ssl
 
 import httpx
 
@@ -41,7 +43,11 @@ def _binding(origin, token, media, scope):
 @contextmanager
 def _orders(*, origin, token, media, scope):
     url, headers = _binding(origin, token, media, scope)
-    with httpx.Client(base_url=url, headers=headers, follow_redirects=False, trust_env=False,
+    ca = os.getenv("MUSE_ORDER_CA_FILE")
+    if ca and (not os.path.isabs(ca) or url.scheme != "https"):
+        raise ValueError("invalid_muse_order_trust")
+    trust = ssl.create_default_context(cafile=ca) if ca else True
+    with httpx.Client(base_url=url, headers=headers, follow_redirects=False, trust_env=False, verify=trust,
                       timeout=httpx.Timeout(30, connect=5)) as client:
         yield Orders(client, media)
 

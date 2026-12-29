@@ -221,12 +221,22 @@ func testManagedCreate(t *testing.T, target core.Media) {
 			verify(ui)
 			var readerConfig []byte
 			var posts atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			secureOrders := chain && os.Getenv("MUSE_TEST_DOMAIN_TLS") == "1"
+			if secureOrders {
+				_, api = SplitOrderTransport(api)
+			}
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodPost {
 					posts.Add(1)
 				}
 				api.ServeHTTP(w, r)
 			}))
+			if secureOrders {
+				server.StartTLS()
+				trustOrderServer(t, server)
+			} else {
+				server.Start()
+			}
 			defer server.Close()
 			var first string
 			for range 2 {

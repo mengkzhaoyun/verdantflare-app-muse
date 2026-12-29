@@ -144,7 +144,7 @@ if mode == "cancel":
         server.tasks.update(server.tasks.get(task), status="cancelled")
     print("true")
     sys.exit()
-assert cfg["origin"].startswith("http://127.0.0.1:")
+assert cfg["origin"].startswith("https://127.0.0.1:" if os.getenv("MUSE_ORDER_CA_FILE") else "http://127.0.0.1:")
 os.environ[prefix + "TOKEN"] = cfg["token"]
 os.environ["MUSE_ORIGIN"] = cfg["origin"]
 owner = dict(organization_id=org, user_id=user)
