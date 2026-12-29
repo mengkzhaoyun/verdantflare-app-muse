@@ -314,6 +314,28 @@ class BrowserSenderTests(unittest.TestCase):
             lambda frame, ticket: self.receipt if frame == ticket + ":job" else None,
             timeout=600))
 
+    def test_socket_filter_drops_queries_and_requires_exact_origin_and_path(self):
+        from muse_response import SocketResponses
+        from unittest.mock import Mock
+        accept = Mock(return_value=True)
+        sockets = SocketResponses(self.page, accept)
+        endpoint = "wss://hatch.metaaivm.com/v1/noise"
+        for url in ["ws://hatch.metaaivm.com/v1/noise", "wss://hatch.metaaivm.com.invalid/v1/noise",
+                    "wss://hatch.metaaivm.com@other.invalid/v1/noise", endpoint + "/other",
+                    endpoint + "#fragment", endpoint + "%2f", "wss://hatch.metaaivm.com:8000/v1/noise"]:
+            sock = Mock(url=url)
+            sockets.attach(sock)
+            sock.on.assert_not_called()
+        accept.assert_not_called()
+        sock = Mock(url=endpoint + "?private=not-for-adapter")
+        sockets.attach(sock)
+        accept.assert_called_once_with(endpoint)
+        self.assertEqual(sock.on.call_count, 2)
+        accept.return_value = False
+        denied = Mock(url=endpoint)
+        sockets.attach(denied)
+        denied.on.assert_not_called()
+
     def test_socket_ignores_history_then_accepts_current(self):
         sender = self.socket_sender(["older:job", "request-1:job"])
         self.assertEqual(sender.send_once("test"), self.receipt)

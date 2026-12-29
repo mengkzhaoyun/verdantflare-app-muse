@@ -78,11 +78,18 @@ class SocketResponses:
         self.page.on("websocket", self.attach)
 
     def attach(self, socket):
-        if not socket.url.startswith("wss://muse.ai/") or self.accepts_url(socket.url) is not True:
+        # The web client can open multiple connections to this exact origin.
+        # A URL is only a filter, never a request ID. Do not forward its query.
+        raw = socket.url
+        endpoint = raw.partition("?")[0]
+        if ("#" in raw or not (endpoint.startswith("wss://muse.ai/")
+                              or endpoint == "wss://hatch.metaaivm.com/v1/noise")):
+            return
+        if self.accepts_url(endpoint) is not True:
             return
 
         def relay(direction, frame):
-            if self.active is not None:
+            if self.active is not None and self.page.url.startswith(HOME):
                 self.active(socket, direction, frame)
 
         socket.on("framesent", lambda frame: relay("sent", frame))
@@ -121,8 +128,10 @@ class SocketResponses:
 
         def arm():
             nonlocal armed
+            if armed or invalid or not self.page.url.startswith(HOME):
+                return False
             armed = True
-            return not invalid
+            return True
 
         def result():
             return evidence
