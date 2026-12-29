@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from muse_composer import ComposerStopped
 
 
-class _TextTask:
+class _InputTask:
     purpose = "generate"
     references = ()
     frame = pin = None
@@ -23,13 +23,25 @@ class _TextTask:
             self.frame = SimpleNamespace(**params["image_output"])
             self.purpose = "first_frame"
             self._binding.update(kind="task_output", purpose=self.purpose, frame=dict(params["image_output"]))
+        if "project_input" in params:
+            from muse_project import ProjectScope, project_pins, validate_project_options
+            validate_project_options(media, params)
+            self.purpose = "edit" if intent["operation"] == "edit" else "reference"
+            self.pin, self.references = project_pins(ProjectScope(**scope), params,
+                                                     purpose=self.purpose, image=True)
+            self._binding.update(kind="user_import", purpose=self.purpose)
+            if self.pin:
+                self._binding.update(artifact_id=self.pin.artifact_id, sha256=self.pin.sha256)
+            if self.references:
+                self._binding["references"] = [dict(artifact_id=p.artifact_id, sha256=p.sha256)
+                                                for p in self.references]
         self._params = params
 
     def binding(self):
         return self._binding
 
     def arguments(self):
-        return dict(model=self._binding["intent"]["model_id"], operation="generate", parameters=self._params)
+        return dict(model=self._binding["intent"]["model_id"], operation=self._binding["intent"]["operation"], parameters=self._params)
 
 
 def _unique(pairs):
@@ -56,7 +68,7 @@ def text_loader(*, organization, user, project, account, media, origin, token):
     scope = dict(organization_id=organization, user_id=user, project_id=project)
     bound = media, account
 
-    def load(*, media, account, task_id, key, digest, frame_digest=None):
+    def load(*, media, account, task_id, key, digest, frame_digest=None, purpose=None, revision_id=None):
         try:
             if (bound != (media, account) or not valid(task_id) or not valid(key)
                     or not re.fullmatch("[a-f0-9]{64}", digest)):
@@ -67,6 +79,13 @@ def text_loader(*, organization, user, project, account, media, origin, token):
                     raise ValueError
                 identity[0] = "frame-input-v1"
                 identity.append(frame_digest)
+            imported = purpose is not None or revision_id is not None
+            if imported:
+                if (media != "image" or frame_digest is not None or purpose not in ("edit", "reference")
+                        or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", revision_id)):
+                    raise ValueError
+                identity[0] = "project-input-v1"
+                identity.extend([purpose, revision_id])
             conn = connect(endpoint.hostname, port, timeout=5, **options)
             try:
                 conn.request("POST", "/internal/muse/text-input", json.dumps(identity).encode("ascii"),
@@ -96,6 +115,10 @@ def text_loader(*, organization, user, project, account, media, origin, token):
                         or not re.fullmatch(r"vfa1_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
                                             frame["artifact_id"])):
                     raise ValueError
+            if imported:
+                allowed.update(("project_input", "artifact_id", "reference_artifact_ids", "options"))
+                if not isinstance(params.get("project_input"), dict):
+                    raise ValueError
             if (echo != identity or not isinstance(params, dict) or set(params) - allowed
                     or params.get("model") != model or params.get("project_id") != project
                     or params.get(selector) != "muse"):
@@ -105,7 +128,10 @@ def text_loader(*, organization, user, project, account, media, origin, token):
                 raise ValueError
             intent = dict(schema_version=1, domain_task_id=task_id, idempotency_key=key,
                           channel_account_id=account, model_id=model, operation="generate", input_sha256=digest)
-            return _TextTask(media, scope, intent, params)
+            if imported:
+                intent["operation"] = "edit" if purpose == "edit" else "generate"
+                return _InputTask(media, dict(scope, revision_id=revision_id), intent, params)
+            return _InputTask(media, scope, intent, params)
         except Exception:
             raise ComposerStopped("input_unavailable") from None
 

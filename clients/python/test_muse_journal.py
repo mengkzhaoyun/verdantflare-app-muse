@@ -73,6 +73,41 @@ class ProjectJournalTest(unittest.TestCase):
     def prepare(self):
         return self.host.prepare(self.store, media="image", expected=self.expected, **self.scope_args)
 
+    def test_private_project_input(self):
+        from muse_lookup import TextInputReader
+        from muse_project import project_pins
+
+        scope = TextScope(self.scope.organization_id, self.scope.user_id, self.scope.project_id)
+        auth = Mock(return_value=True)
+        reader = TextInputReader(self.host, self.store, scope=scope, media="image",
+                                 account="account", token="i"*32, authorized=auth)
+        query = ["project-input-v1", *reader.prefix[1:], "task", "key",
+                 self.expected["input_sha256"], "edit", self.scope.revision_id]
+        raw = json.dumps(query).encode()
+        self.record.status, self.record.phase, self.record.artifact_id = "queued", "", None
+        with self.assertRaises(ValueError):
+            reader._read(raw)
+        orders = Mock(media="image")
+        orders.recover.return_value = self.queued
+        self.host.dispatch(self.store, orders, lambda *a, **kw: self.queued, task="task", **self.scope_args)
+        self.assertEqual(json.loads(reader._read(raw)), [query, self.params])
+        for index, value in ((0, "input-v1"), (7, "other"), (8, "2"*64), (9, "reference"),
+                             (10, str(UUID(int=9))), (10, None)):
+            wrong = query.copy()
+            wrong[index] = value
+            with self.assertRaises(ValueError):
+                reader._read(json.dumps(wrong).encode())
+        auth.side_effect = [True, False]
+        with self.assertRaises(ValueError):
+            reader._read(raw)
+        auth.side_effect = None
+        self.record.status = "canceled"
+        with self.assertRaises(ValueError):
+            reader._read(raw)
+        self.params["project_input"]["url"] = "unexpected"
+        with self.assertRaises(ProjectMismatch):
+            project_pins(self.scope, self.params, purpose="edit", image=True)
+
     def test_submission_requires_acknowledged_unaccepted_order(self):
         row = self.prepare()
         with self.assertRaises(ProjectMismatch):

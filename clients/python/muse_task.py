@@ -5,7 +5,7 @@ import json
 import re
 
 from muse_orders import Orders
-from muse_project import PinnedMedia, ProjectMismatch, ProjectScope, validate_project_media
+from muse_project import PinnedMedia, ProjectMismatch, ProjectScope, project_pins
 
 
 @dataclass(frozen=True)
@@ -170,34 +170,5 @@ def validate_record(record, media, scope, account, expected):
             raise ProjectMismatch("invalid_text_input")
         return ProjectTask(media, scope, None, "first_frame" if frame else purpose, snapshot, frame=frame)
     params = saved["parameters"]
-    binding = params.get("project_input")
-    if (not isinstance(binding, dict) or binding.get("kind") != "user_import"
-            or params.get("project_id", scope.project_id) != scope.project_id
-            or "reference_images" in params or "source_artifact_id" in params
-            or binding.get("purpose") != purpose or binding.get("scope") != asdict(scope)):
-        raise ProjectMismatch("wrong_project_scope")
-    refs = ()
-    if "references" in binding or "reference_artifact_ids" in params or purpose == "reference":
-        raw = binding.get("references")
-        if not image or not isinstance(raw, list) or not raw:
-            raise ProjectMismatch("invalid_references")
-        try:
-            refs = tuple(PinnedMedia(**item) for item in raw)
-        except TypeError:
-            raise ProjectMismatch("invalid_references") from None
-        for ref in refs:
-            validate_project_media(scope, ref, purpose="reference")
-        if params.get("reference_artifact_ids") != [ref.artifact_id for ref in refs]:
-            raise ProjectMismatch("wrong_reference_order")
-    if purpose == "reference":
-        if "file" in binding or "artifact_id" in params:
-            raise ProjectMismatch("conflicting_project_input")
-        return ProjectTask(media, scope, None, purpose, snapshot, refs)
-    try:
-        pin = PinnedMedia(**binding["file"])
-    except (KeyError, TypeError):
-        raise ProjectMismatch("invalid_pin") from None
-    validate_project_media(scope, pin, purpose=purpose)
-    if saved["parameters"].get("artifact_id") != pin.artifact_id:
-        raise ProjectMismatch("wrong_input_version")
+    pin, refs = project_pins(scope, params, purpose=purpose, image=image)
     return ProjectTask(media, scope, pin, purpose, snapshot, refs)

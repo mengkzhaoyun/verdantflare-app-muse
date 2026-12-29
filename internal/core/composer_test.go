@@ -73,6 +73,7 @@ func TestComposerLedger(t *testing.T) {
 				}
 				var refs []ReferenceData
 				if mode == "edit" || mode == "reference" {
+					r.DomainTask = "imgtask-1111111111114111"
 					pin := &ProjectInput{Revision: "00000000-0000-4000-8000-000000000004"}
 					r.Import = pin
 					project := map[string]any{"kind": "user_import", "purpose": mode, "scope": map[string]string{"organization_id": r.Org, "user_id": r.User, "project_id": r.Project, "revision_id": pin.Revision}}

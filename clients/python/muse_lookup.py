@@ -92,7 +92,9 @@ class TextInputReader(TextIntentReader):
             raise ValueError
         frame = (self.media == "video" and len(identity) == 10
                  and identity[:6] == ["frame-input-v1", *self.prefix[1:]])
-        if not frame and (len(identity) != 9 or identity[:6] != self.prefix):
+        project = (self.media == "image" and len(identity) == 11
+                   and identity[:6] == ["project-input-v1", *self.prefix[1:]])
+        if not frame and not project and (len(identity) != 9 or identity[:6] != self.prefix):
             raise ValueError
         task, key, digest = identity[6:9]
         Orders._id(task)
@@ -102,12 +104,23 @@ class TextInputReader(TextIntentReader):
         if self.authorized(self.scope, self.media, self.account, task) is not True:
             raise ValueError
         args = dict(media=self.media, scope=self.scope, account=self.account, task=task, for_submission=True)
+        if project:
+            from muse_project import ProjectScope
+            purpose, revision = identity[9:]
+            if purpose not in ("reference", "edit") or not isinstance(revision, str) or not re.fullmatch(
+                    r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", revision):
+                raise ValueError
+            args["scope"] = ProjectScope(*self.prefix[1:4], revision)
         row = self.journal.load(self.store, **args)
         binding = row.binding()
         expected = dict(schema_version=1, domain_task_id=task, idempotency_key=key,
                         channel_account_id=self.account, model_id="muse-" + self.media + "-2",
                         operation="generate", input_sha256=digest)
         kind, purpose = ("task_output", "first_frame") if frame else ("text", "generate")
+        if project:
+            kind, purpose = "user_import", identity[9]
+            if purpose == "edit":
+                expected["operation"] = "edit"
         if (binding["kind"] != kind or binding["purpose"] != purpose or binding["intent"] != expected
                 or (frame and (not row.frame or row.frame.sha256 != identity[-1]))):
             raise ValueError

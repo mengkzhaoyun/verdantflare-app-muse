@@ -179,10 +179,11 @@ def run(pw, root, media):
             prefix = "请编辑第一张附件图片，其余附件按顺序作为参考图。"
     payload["message"] = prefix + "\ntest prompt"
 
-    expected = Orders._intent(task="task-composer", key="composer", account=account,
+    task_id = "imgtask-1111111111114111" if project_images else "task-composer"
+    expected = Orders._intent(task=task_id, key="composer", account=account,
                               model=model, operation=operation, parameters=params)
     authority = dict(organization_id="org", user_id="owner")
-    record = SimpleNamespace(project_id="project", task_id="task-composer", video_task_id="task-composer",
+    record = SimpleNamespace(project_id="project", task_id=task_id, video_task_id=task_id,
                              engine="muse", service="muse", model=model, idempotency_key="composer",
                              request=params, request_params=dict(params, channel_authority=authority),
                              authority=authority, input_digest=expected["input_sha256"])
@@ -209,7 +210,12 @@ def run(pw, root, media):
                     assert query["frame_digest"] == task.frame.sha256
                 return task
 
-            serve_submission(owner, sys.stdin.buffer, sys.stdout.buffer, load=load, observe=observe)
+            if project_images and os.getenv("MUSE_DOMAIN_CHECKOUT"):
+                from project_reader import installed_project_reader
+                with installed_project_reader(root, task, account, observe) as submit:
+                    submit(owner, sys.stdin.buffer, sys.stdout.buffer)
+            else:
+                serve_submission(owner, sys.stdin.buffer, sys.stdout.buffer, load=load, observe=observe)
         else:
             dispatch_task(owner, task, reload_task=lambda: task, observe=observe,
                           stream=TestStream(sys.stdin, sys.stdout), render=render_message)

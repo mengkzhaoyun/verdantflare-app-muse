@@ -3,7 +3,7 @@
 The host supplies the principal, not the prompt. Its get callback reads a
 relative path on the same trusted origin without redirects or retries.
 """
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 import re
 from tempfile import SpooledTemporaryFile
@@ -165,3 +165,39 @@ def read_project_media(call, get, scope: ProjectScope, pin: PinnedMedia, *, purp
     except BaseException:
         stream.close()
         raise
+
+
+def project_pins(scope, params, *, purpose, image):
+    """Resolve only the ordered imports pinned in the authorized task."""
+    binding = params.get("project_input")
+    if (not isinstance(binding, dict) or binding.get("kind") != "user_import"
+            or params.get("project_id", scope.project_id) != scope.project_id
+            or "reference_images" in params or "source_artifact_id" in params
+            or set(binding) - {"kind", "purpose", "scope", "file", "references"}
+            or binding.get("purpose") != purpose or binding.get("scope") != asdict(scope)):
+        raise ProjectMismatch("wrong_project_scope")
+    refs = ()
+    if "references" in binding or "reference_artifact_ids" in params or purpose == "reference":
+        raw = binding.get("references")
+        if not image or not isinstance(raw, list) or not raw:
+            raise ProjectMismatch("invalid_references")
+        try:
+            refs = tuple(PinnedMedia(**item) for item in raw)
+        except TypeError:
+            raise ProjectMismatch("invalid_references") from None
+        for ref in refs:
+            validate_project_media(scope, ref, purpose="reference")
+        if params.get("reference_artifact_ids") != [ref.artifact_id for ref in refs]:
+            raise ProjectMismatch("wrong_reference_order")
+    if purpose == "reference":
+        if "file" in binding or "artifact_id" in params:
+            raise ProjectMismatch("conflicting_project_input")
+        return None, refs
+    try:
+        pin = PinnedMedia(**binding["file"])
+    except (KeyError, TypeError):
+        raise ProjectMismatch("invalid_pin") from None
+    validate_project_media(scope, pin, purpose=purpose)
+    if params.get("artifact_id") != pin.artifact_id:
+        raise ProjectMismatch("wrong_input_version")
+    return pin, refs
