@@ -1,5 +1,5 @@
 """One installation, one operator. No provider submission or credential API."""
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, suppress
 import hashlib
 import hmac
 import json
@@ -432,14 +432,35 @@ class Request(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-class OriginalRequest(socketserver.StreamRequestHandler):
+class PrivateRequest(socketserver.StreamRequestHandler):
     def handle(self):
         try:
             self.connection.settimeout(120)
-            self.server.collect(self.server.owner, self.rfile, self.wfile)
+            self.server.operation(self.server.owner, self.rfile, self.wfile)
         except Exception:
             # No request contents, paths or account data in server logs.
             return
+
+
+@contextmanager
+def private_workers(owner, collect, *, submit=None):
+    """Never select an operation from request data. A disabled sender has no listener."""
+    with ExitStack() as stack:
+        for name, operation in (("original.sock", collect), ("submit.sock", submit)):
+            path = CONTROL.with_name(name)
+            if path.is_socket():
+                path.unlink()
+            if operation is None:
+                continue
+            server = stack.enter_context(socketserver.UnixStreamServer(str(path), PrivateRequest))
+            stack.callback(path.unlink, missing_ok=True)
+            path.chmod(0o600)
+            server.owner, server.operation = owner, operation
+            worker = threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True)
+            worker.start()
+            stack.callback(worker.join)
+            stack.callback(server.shutdown)
+        yield
 
 
 if __name__ == "__main__":
@@ -455,12 +476,7 @@ if __name__ == "__main__":
     with socketserver.UnixStreamServer(str(CONTROL), Request) as server:
         server.timeout = 2
         server.owner = Controller(Path("/profiles"), Viewer())
-        original = CONTROL.with_name("original.sock")
-        original.unlink(missing_ok=True)
-        with socketserver.UnixStreamServer(str(original), OriginalRequest) as reader:
-            reader.owner, reader.collect = server.owner, serve_original
-            worker = threading.Thread(target=reader.serve_forever, daemon=True)
-            worker.start()
+        with private_workers(server.owner, serve_original):
             try:
                 while True:
                     server.handle_request()
@@ -470,4 +486,3 @@ if __name__ == "__main__":
                     if server.owner.worker_cancel is not None:
                         server.owner.worker_cancel.set()
                 server.owner.close()
-                original.unlink(missing_ok=True)

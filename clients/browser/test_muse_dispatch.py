@@ -24,6 +24,50 @@ def source(media="image", purpose="generate", **options):
 
 
 class StoredDispatchTests(unittest.TestCase):
+    def test_submission_refuses_stale_or_changed_work(self):
+        import threading
+        from muse_dispatch import serve_submission
+        task = source()
+        binding = task.binding()
+        binding.update(media="image", kind="text", purpose="generate")
+        binding["intent"]["schema_version"] = 1
+        scope = _scope_id(binding["scope"])
+        verified = "abcdefff-0000-4000-8000-000000000003"
+        revision = "abcdefff-0000-4000-8000-000000000002"
+        header = ["submit-text-v1", scope, verified, revision, "image", "account", "task", "key", "a"*64]
+        with TemporaryDirectory() as tmp, patch("muse_dispatch.dispatch_task") as send:
+            owner = SimpleNamespace(scope=scope, gate=threading.Lock(), verification_id=verified,
+                                    revision=revision, checked=1, state="idle", online=True,
+                                    session="", root=Path(tmp))
+            (owner.root / scope).mkdir()
+            load = Mock(return_value=task)
+            def run(fields):
+                raw = json.dumps(fields).encode() + b"\n"
+                serve_submission(owner, io.BytesIO(raw), io.BytesIO(), load=load, observe=Mock())
+            for index, value in [(0, "collect-v1"), (1, "0"*64), (2, revision), (3, verified), (4, "other")]:
+                changed = header.copy()
+                changed[index] = value
+                with self.assertRaises(ComposerStopped):
+                    run(changed)
+            with self.assertRaises(ComposerStopped):
+                run(header + ["unexpected prompt"])
+            load.assert_not_called()
+            for index, value in [(4, "video"), (5, "foreign"), (6, "another"), (7, "new"), (8, "b"*64)]:
+                changed = header.copy()
+                changed[index] = value
+                with self.assertRaisesRegex(ComposerStopped, "submission_mismatch"):
+                    run(changed)
+            task.references = ("unexpected",)
+            with self.assertRaisesRegex(ComposerStopped, "submission_mismatch"):
+                run(header)
+            task.references = ()
+            trace = Trace("thread", "00000000-0000-4000-8000-000000000001",
+                          "00000000-0000-4000-8000-000000000002", "call_"+"2"*32)
+            _save_receipt(owner, "image", binding, render_message(task), "a"*64, trace)
+            with self.assertRaisesRegex(ComposerStopped, "already_attempted"):
+                run(header)
+            send.assert_not_called()
+
     def test_original_requires_ledger_before_browser(self):
         from muse_dispatch import serve_original
         task = source()

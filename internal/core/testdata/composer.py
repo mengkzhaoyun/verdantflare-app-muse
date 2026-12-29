@@ -66,21 +66,39 @@ def run(pw, root, media):
                                       lambda res: Trace(**res.json()), timeout=3000)
         return subscribe
 
-    account = input()
+    recovering = len(sys.argv) == 6 and sys.argv[5] == "recover"
+    if recovering:
+        identity = json.dumps(["muse-orders-v1", "org", "owner", "project", proof], separators=(",", ":"))
+        account = "muse_" + sha256(identity.encode()).hexdigest()
+    else:
+        account = input()
     if sys.argv[2] == "stored":
         from stored import stores
         store, journal, scope_obj = stores(media, Path(sys.argv[3]))
         first = "请生成一张图片。画面比例 16:9。" if media == "image" else "请生成一段视频。画面比例 16:9。时长 5 秒。"
         payload["message"] = first + "\n冰岛湖面，薄雾随风飘动。"
         with patch.object(Viewer, "launch", launch):
-            dispatch_stored(owner, journal, store, media=media, scope=scope_obj, account=account,
-                            task_id=sys.argv[4], observe=observe, stream=DesktopStream(sys.stdin, sys.stdout))
+            if recovering:
+                from muse_dispatch import serve_submission
+                owner.close()
+                owner.online = True
+                owner.verification_id = "abcdefff-0000-4000-8000-000000000003"
+                owner.revision = "abcdefff-0000-4000-8000-000000000002"
+
+                def load(*, media, account, task_id):
+                    return journal.load(store, media=media, scope=scope_obj, account=account,
+                                        task=task_id, for_submission=True)
+
+                serve_submission(owner, sys.stdin.buffer, sys.stdout.buffer, load=load, observe=observe)
+            else:
+                dispatch_stored(owner, journal, store, media=media, scope=scope_obj, account=account,
+                                task_id=sys.argv[4], observe=observe, stream=DesktopStream(sys.stdin, sys.stdout))
         assert len(requests) == 1 and owner.worker_cancel is None
         restarted = Controller(root, Viewer(), lambda: True)
         restarted.handle("status", {"scope": scope})
         saved_task = journal.load(store, media=media, scope=scope_obj, account=account, task=sys.argv[4])
         assert stored_trace(restarted, saved_task, render_message(saved_task), proof, expected_job=job) == trace
-        if len(sys.argv) == 6 and sys.argv[5] == "recover":
+        if recovering:
             # Replay the browser's observed request in the offline history page.
             (root / "message.txt").write_text(requests[0].post_data_json["message"], encoding="utf8")
             return

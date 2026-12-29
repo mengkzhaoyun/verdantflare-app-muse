@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -131,6 +132,25 @@ func testManagedDesktopQueue(t *testing.T, recoverMissing bool) {
 					process = exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "../core/testdata/composer.py", string(r.Media), mode, work, r.DomainTask)
 					if recoverMissing {
 						process.Args = append(process.Args, "recover")
+						dir, e := os.MkdirTemp("", "send-")
+						check(t, e)
+						t.Cleanup(func() { os.RemoveAll(dir) })
+						ln, e := net.Listen("unix", filepath.Join(dir, "submit.sock"))
+						check(t, e)
+						defer ln.Close()
+						sender := textSender{scope: sc, account: account, controller: filepath.Join(dir, "control.sock"),
+							verification: "abcdefff-0000-4000-8000-000000000003", revision: "abcdefff-0000-4000-8000-000000000002"}
+						pipe, _, _, e := sender.open(ctx, r)
+						check(t, e)
+						t.Cleanup(func() { pipe.Close() })
+						conn, e := ln.Accept()
+						check(t, e)
+						t.Cleanup(func() { conn.Close() })
+						check(t, conn.SetDeadline(time.Now().Add(time.Minute)))
+						process.Stdin, process.Stdout, process.Stderr = conn, conn, os.Stderr
+						process.WaitDelay = 3 * time.Second
+						check(t, process.Start())
+						return pipe, nil, nil, nil
 					}
 					process.Stderr = os.Stderr
 					out, e := process.StdoutPipe()

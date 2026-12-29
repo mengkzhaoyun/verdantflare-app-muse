@@ -115,18 +115,73 @@ def collect_stored(owner, journal, store, *, media, scope, account, task_id, job
 class DesktopStream:
     """One private line stream per submission. The host owns its lifetime."""
 
-    def __init__(self, reader, writer):
+    def __init__(self, reader, writer, *, binary=False):
         self.reader, self.writer = reader, writer
+        self.binary = binary
 
     def send(self, event):
         line = json.dumps(event, ensure_ascii=True, separators=(",", ":")) + "\n"
+        if self.binary:
+            line = line.encode("ascii")
         if len(line) > 8192 or self.writer.write(line) != len(line):
             raise ComposerStopped("handoff_failed")
         self.writer.flush()
 
     def exchange(self, event):
         self.send(event)
-        return self.reader.readline(4) == "ok\n"
+        return self.reader.readline(4) == (b"ok\n" if self.binary else "ok\n")
+
+
+def serve_submission(owner, source, sink, *, load, observe):
+    """One private connection, one domain lookup identity, no caller-provided draft.
+
+    load is the installation's authenticated submission reader, never the
+    read-only history projection. It must reject cancelled or terminal tasks.
+    """
+    line = source.readline(2049)
+    if len(line) > 2048 or not line.endswith(b"\n") or not callable(load) or not callable(observe):
+        raise ComposerStopped("invalid_submission")
+    try:
+        fields = json.loads(line)
+    except ValueError:
+        raise ComposerStopped("invalid_submission") from None
+    if not isinstance(fields, list) or len(fields) != 9 or not all(isinstance(v, str) for v in fields):
+        raise ComposerStopped("invalid_submission")
+    version, scope, verification, revision, media, account, task_id, key, digest = fields
+    nonce = r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}"
+    if (version != "submit-text-v1" or media not in ("image", "video")
+            or not all(re.fullmatch(nonce, v) for v in (verification, revision))
+            or not all(re.fullmatch("[a-f0-9]{64}", v) for v in (scope, digest))
+            or not all(re.fullmatch("[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,191}", v) for v in (account, task_id, key))):
+        raise ComposerStopped("invalid_submission")
+
+    def current():
+        with owner.gate:
+            if (owner.scope != scope or owner.verification_id != verification or owner.revision != revision
+                    or not owner.checked or owner.state != "idle" or owner.session or not owner.online):
+                raise ComposerStopped("desktop_changed")
+
+    def reload_task():
+        current()
+        row = load(media=media, account=account, task_id=task_id)
+        binding = row.binding()
+        expected = dict(schema_version=1, domain_task_id=task_id, idempotency_key=key,
+                        channel_account_id=account, model_id="muse-" + media + "-2",
+                        operation="generate", input_sha256=digest)
+        if (row.media != media or row.purpose != "generate" or row.frame or row.pin or row.references
+                or binding.get("kind") != "text" or binding.get("media") != media
+                or binding.get("purpose") != "generate" or _scope_id(binding["scope"]) != scope
+                or binding.get("intent") != expected):
+            raise ComposerStopped("submission_mismatch")
+        current()
+        return row
+
+    task = reload_task()
+    path = _receipt_file(owner, media, task.binding())
+    if path.is_symlink() or path.exists():
+        raise ComposerStopped("already_attempted")
+    dispatch_task(owner, task, reload_task=reload_task, render=render_message,
+                  observe=observe, stream=DesktopStream(source, sink, binary=True))
 
 
 def render_message(task):

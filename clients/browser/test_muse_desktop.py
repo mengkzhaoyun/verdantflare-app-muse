@@ -1,11 +1,43 @@
 import json
 import os
+import socket
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
 from muse_desktop import Controller
+
+
+class WorkerTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "requires Unix sockets")
+    def test_private_workers(self):
+        from muse_desktop import private_workers
+
+        def operation(marker):
+            def handle(owner, source, sink):
+                sink.write(marker + source.readline(32))
+            return handle
+
+        def read(path):
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(3)
+                client.connect(str(path))
+                client.sendall(b"test\n")
+                return client.recv(32)
+
+        with TemporaryDirectory() as tmp, patch("muse_desktop.CONTROL", Path(tmp)/"control.sock"):
+            submit, original = Path(tmp)/"submit.sock", Path(tmp)/"original.sock"
+            with socket.socket(socket.AF_UNIX) as old:
+                old.bind(str(submit))
+            with private_workers(None, operation(b"read")):
+                self.assertFalse(submit.exists())
+                self.assertEqual(read(original), b"readtest\n")
+            with private_workers(None, operation(b"read"), submit=operation(b"send")):
+                self.assertEqual(submit.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(read(submit), b"sendtest\n")
+                self.assertEqual(read(original), b"readtest\n")
+            self.assertFalse(submit.exists() or original.exists())
 
 
 class DesktopTests(unittest.TestCase):
