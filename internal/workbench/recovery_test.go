@@ -3,7 +3,9 @@ package workbench
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +20,46 @@ import (
 	"github.com/verdantflarehub/verdantflare-app-muse/internal/channel"
 	"github.com/verdantflarehub/verdantflare-app-muse/internal/core"
 )
+
+func TestTextRecoveryReverification(t *testing.T) {
+	sc := core.Scope{Org: "org", User: "owner", Project: "project"}
+	db, err := core.Open(t.Context(), filepath.Join(t.TempDir(), "ledger"))
+	check(t, err)
+	defer db.Close()
+	key := func(v string) string { return strings.Repeat(v, 32) }
+	c := Credentials{"station", key("a"), key("b"), key("c")}
+	proof := key("12")
+	raw, _ := json.Marshal([]string{"muse-orders-v1", sc.Org, sc.User, sc.Project, proof})
+	account := fmt.Sprintf("muse_%x", sha256.Sum256(raw))
+	socket, state, verify := testController(t, sc, c, proof)
+	rec := &desktopRecovery{account: account, lookup: func(context.Context, channel.Principal, string) (channel.ProjectTask, error) {
+		t.Fatal("login must not start collection")
+		return channel.ProjectTask{}, core.ErrAccess
+	}}
+	ui, _, err := managedHandlers(db, sc, c, "", "", nil, socket, rec)
+	check(t, err)
+	verify(ui)
+	initial := rec.session.Load()
+	if initial == nil {
+		t.Fatal("missing text recovery session")
+	}
+	state.Store("failed")
+	rec.busy.Lock()
+	verify(ui)
+	rec.busy.Unlock()
+	if rec.session.Load() != initial {
+		t.Fatal("verification interrupted active recovery")
+	}
+	verify(ui)
+	if rec.session.Load() != nil {
+		t.Fatal("failed verification retained text recovery session")
+	}
+	state.Store("idle")
+	verify(ui)
+	if fresh := rec.session.Load(); fresh == nil || fresh == initial {
+		t.Fatal("fresh verification did not restore text recovery")
+	}
+}
 
 func TestRecoveryCredentials(t *testing.T) {
 	sc := core.Scope{Org: "org", User: "owner", Project: "project"}

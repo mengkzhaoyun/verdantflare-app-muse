@@ -97,7 +97,7 @@ func desktopControllerRoutes(mux *http.ServeMux, sc core.Scope, socket string, d
 					return
 				}
 			}
-			if recovery != nil && (recovery.attach != nil || recovery.registration != nil || recovery.frame != nil) && (act == "check" || act == "confirm") {
+			if recovery != nil && (act == "check" || act == "confirm") {
 				if !recovery.busy.TryLock() {
 					fail(409, "DESKTOP_CHANGED")
 					return

@@ -120,10 +120,8 @@ func catalogPublisher(sc core.Scope) (*channel.CatalogPublisher, error) {
 		os.Getenv("ETCD_USERNAME") == "" || os.Getenv("ETCD_PASSWORD") == "" {
 		return nil, core.ErrInvalid
 	}
-	for _, key := range []string{"ETCD_PASSWORD", "MUSE_MANAGEMENT_TOKEN", "MUSE_IMAGE_TOKEN", "MUSE_VIDEO_TOKEN", "MUSE_IMAGE_BUDGET_TOKEN", "MUSE_VIDEO_BUDGET_TOKEN", "MUSE_IMAGE_LOOKUP_TOKEN", "MUSE_VIDEO_LOOKUP_TOKEN", "MUSE_IMAGE_FRAME_TOKEN", "MUSE_IMAGE_INPUT_TOKEN", "MUSE_VIDEO_INPUT_TOKEN"} {
-		if d.Password == os.Getenv(key) {
-			return nil, core.ErrInvalid
-		}
+	if !isolatedCatalogPassword(d.Password) {
+		return nil, core.ErrInvalid
 	}
 	if d.Endpoint == "" || d.ScopeID == "" {
 		return nil, core.ErrInvalid
@@ -134,4 +132,19 @@ func catalogPublisher(sc core.Scope) (*channel.CatalogPublisher, error) {
 	}
 	defer f.Close()
 	return channel.NewCatalogPublisher(d, sc, workbench.InstalledVersion(), f)
+}
+
+func isolatedCatalogPassword(password string) bool {
+	if password == "" || password == os.Getenv("ETCD_PASSWORD") ||
+		password == os.Getenv("MUSE_MANAGEMENT_TOKEN") || password == os.Getenv("MUSE_IMAGE_FRAME_TOKEN") {
+		return false
+	}
+	for _, prefix := range []string{"MUSE_IMAGE_", "MUSE_VIDEO_"} {
+		for _, role := range []string{"TOKEN", "BUDGET_TOKEN", "LOOKUP_TOKEN", "INPUT_TOKEN", "COLLECT_TOKEN"} {
+			if password == os.Getenv(prefix+role) {
+				return false
+			}
+		}
+	}
+	return true
 }

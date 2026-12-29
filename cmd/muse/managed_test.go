@@ -99,3 +99,23 @@ func TestCatalogPublisherOptIn(t *testing.T) {
 		t.Fatal("shared credential")
 	}
 }
+
+func TestCatalogCannotReuseCollectionCredentials(t *testing.T) {
+	password := rand.Text() + rand.Text()
+	if isolatedCatalogPassword("") || !isolatedCatalogPassword(password) {
+		t.Fatal("catalog password validation")
+	}
+	for _, role := range []string{
+		"ETCD_PASSWORD", "MUSE_MANAGEMENT_TOKEN", "MUSE_IMAGE_FRAME_TOKEN",
+		"MUSE_IMAGE_TOKEN", "MUSE_VIDEO_TOKEN", "MUSE_IMAGE_LOOKUP_TOKEN", "MUSE_VIDEO_LOOKUP_TOKEN",
+		"MUSE_IMAGE_INPUT_TOKEN", "MUSE_VIDEO_INPUT_TOKEN", "MUSE_IMAGE_BUDGET_TOKEN", "MUSE_VIDEO_BUDGET_TOKEN",
+		"MUSE_IMAGE_COLLECT_TOKEN", "MUSE_VIDEO_COLLECT_TOKEN",
+	} {
+		t.Run(role, func(t *testing.T) {
+			t.Setenv(role, password)
+			if isolatedCatalogPassword(password) {
+				t.Fatal("catalog publication accepted a shared password")
+			}
+		})
+	}
+}
