@@ -36,20 +36,46 @@ func TestManagedFrameCreate(t *testing.T) {
 	}
 	testManagedCreate(t, core.Video)
 }
-func testManagedCreate(t *testing.T, collect core.Media) {
-	withFrame := collect == core.Video
+func TestManagedStationChain(t *testing.T) {
+	if os.Getenv("MUSE_TEST_MANAGED_STATION") != "1" || os.Getenv("MUSE_BROWSER_TEST") != "1" || os.Getenv("MUSE_LOCAL_FIXTURES") == "" {
+		t.Skip("requires isolated Station, browser and archived fixtures")
+	}
+	testManagedCreate(t, "chain")
+}
+func testManagedCreate(t *testing.T, target core.Media) {
+	chain := target == "chain"
+	var imageWork, sharedDB, imageVersion string
+	if chain {
+		imageWork = t.TempDir()
+		sharedDB = filepath.Join(t.TempDir(), "calls.db")
+	}
 	if os.Getenv("MUSE_DOMAIN_CHECKOUT") == "" || os.Getenv("MUSE_TEST_DEPS") == "" {
 		t.Skip("requires local MCP services and dependencies")
 	}
 	for _, media := range []core.Media{core.Image, core.Video} {
+		collect := target
+		if chain {
+			collect = media
+		}
+		withFrame := collect == core.Video
 		if collect != "" && media != collect {
 			continue
 		}
 		t.Run(string(media), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 240*time.Second)
+			managed := chain
+			ctx, cancel := context.WithTimeout(t.Context(), 360*time.Second)
 			defer cancel()
 			work := t.TempDir()
-			db, err := core.Open(ctx, filepath.Join(work, "calls.db"))
+			orderDB := filepath.Join(work, "calls.db")
+			idem := "my-task"
+			if chain {
+				orderDB = sharedDB
+				if media == core.Image {
+					work = imageWork
+					idem = "image-source"
+				}
+			}
+			db, err := core.Open(ctx, orderDB)
 			check(t, err)
 			defer db.Close()
 			sc := core.Scope{Org: "org", User: "owner", Project: "project"}
@@ -64,7 +90,11 @@ func testManagedCreate(t *testing.T, collect core.Media) {
 				sc = core.Scope{Org: "11111111-1111-7111-8111-111111111111", User: "22222222-2222-7222-8222-222222222222", Project: "33333333-3333-7333-8333-333333333333"}
 				ids, _ := json.Marshal([]string{sc.Org, sc.User, sc.Project})
 				t.Setenv("TEST_FRAME_SCOPE", string(ids))
-				t.Setenv("MUSE_TEST_STATION_URL", "")
+				if !managed {
+					t.Setenv("MUSE_TEST_STATION_URL", "")
+				} else if os.Getenv("MUSE_TEST_STATION_URL") == "" {
+					t.Fatal("isolated Station required")
+				}
 				proof = "2183e51b628725b7f9e177be0575704c03cf625a6a8002ade381f7bb1bb2bb66"
 			}
 			identity, _ := json.Marshal([]string{"muse-orders-v1", sc.Org, sc.User, sc.Project, proof})
@@ -72,7 +102,16 @@ func testManagedCreate(t *testing.T, collect core.Media) {
 			check(t, db.BindDesktopAccount(ctx, sc, proof))
 			check(t, db.SetGrant(ctx, sc.Org, account, media, true))
 			var parent core.ImageSource
-			if withFrame {
+			if chain && withFrame {
+				base, e := db.ByKey(ctx, sc, "image-source")
+				check(t, e)
+				original, _, e := db.WorkOriginal(ctx, sc, base.ID, 0)
+				check(t, e)
+				if imageVersion == "" || base.Media != core.Image || base.Account != account {
+					t.Fatal("missing registered parent")
+				}
+				parent = core.ImageSource{ID: base.ID, SHA256: original.SHA256}
+			} else if withFrame {
 				data, e := os.ReadFile(filepath.Join(os.Getenv("MUSE_LOCAL_FIXTURES"), "I5-iceland.webp"))
 				check(t, e)
 				digest := fmt.Sprintf("%x", sha256.Sum256(data))
@@ -115,11 +154,16 @@ func testManagedCreate(t *testing.T, collect core.Media) {
 			frameToken := key()
 			if withFrame {
 				var stopFrame func()
-				frameOrigin, stopFrame = startDomainReader(t, ctx, core.Image, t.TempDir(), account, frameToken, project.URL, projectToken, "frame", map[string]string{"call": parent.ID, "digest": parent.SHA256})
+				dir := t.TempDir()
+				if chain {
+					dir = imageWork
+				}
+				frameOrigin, stopFrame = startDomainReader(t, ctx, core.Image, dir, account, frameToken, project.URL, projectToken, "frame", map[string]string{"call": parent.ID, "digest": parent.SHA256, "version": imageVersion})
 				defer stopFrame()
 			}
 			run := func(ctx context.Context, mode string, cfg map[string]string, out any) error {
 				cfg["project_url"], cfg["project_token"] = project.URL, projectToken
+				cfg["idem"], cfg["version"] = idem, imageVersion
 				if withFrame {
 					cfg["frame"], cfg["frame_token"] = frameOrigin, frameToken
 				}
@@ -187,40 +231,49 @@ func testManagedCreate(t *testing.T, collect core.Media) {
 			register := func(call core.Call, resume bool) string {
 				args := map[string]string{"origin": server.URL, "token": token, "account": account, "task": first}
 				var fixed string
-				if !resume {
+				if !resume && !managed {
 					check(t, run(ctx, "register", args, &fixed))
 					return fixed
 				}
 				secret := key()
 				out := make(chan string, 1)
-				target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.Method != "POST" || r.URL.RequestURI() != "/internal/muse/collect" {
-						w.WriteHeader(400)
-						return
-					}
-					body, e := io.ReadAll(r.Body)
-					if e != nil {
-						w.WriteHeader(400)
-						return
-					}
-					headers, _ := json.Marshal(r.Header)
-					args["headers"], args["payload"], args["secret"] = string(headers), string(body), secret
-					var version string
-					if run(ctx, "register", args, &version) != nil {
-						w.WriteHeader(409)
-						return
-					}
-					out <- version
-					w.Header().Set("Cache-Control", "no-store")
-					w.WriteHeader(204)
-				}))
-				defer target.Close()
+				var origin string
+				if managed {
+					args["secret"] = secret
+					var stop func()
+					origin, stop = startDomainReader(t, ctx, media, work, account, token, project.URL, projectToken, "notify", args)
+					defer stop()
+				} else {
+					target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.Method != "POST" || r.URL.RequestURI() != "/internal/muse/collect" {
+							w.WriteHeader(400)
+							return
+						}
+						body, e := io.ReadAll(r.Body)
+						if e != nil {
+							w.WriteHeader(400)
+							return
+						}
+						headers, _ := json.Marshal(r.Header)
+						args["headers"], args["payload"], args["secret"] = string(headers), string(body), secret
+						var version string
+						if run(ctx, "register", args, &version) != nil {
+							w.WriteHeader(409)
+							return
+						}
+						out <- version
+						w.Header().Set("Cache-Control", "no-store")
+						w.WriteHeader(204)
+					}))
+					defer target.Close()
+					origin = target.URL
+				}
 				config := cfg.RecoveryConfig
-				config.Collectors = map[core.Media]channel.TextReaderBinding{media: {Origin: target.URL, Token: token}}
+				config.Collectors = map[core.Media]channel.TextReaderBinding{media: {Origin: origin, Token: token}}
 				if _, _, e := managedRecovery(db, sc, c, "", "", config, socket); e == nil {
 					t.Fatal("execution token reused")
 				}
-				config.Collectors[media] = channel.TextReaderBinding{Origin: target.URL, Token: secret}
+				config.Collectors[media] = channel.TextReaderBinding{Origin: origin, Token: secret}
 				desk, execAPI, e := managedRecovery(db, sc, c, "", "", config, socket)
 				check(t, e)
 				post := func(h http.Handler, id, slot string) int {
@@ -237,6 +290,25 @@ func testManagedCreate(t *testing.T, collect core.Media) {
 					t.Fatal("collection bypassed management")
 				}
 				verify(desk)
+				if managed {
+					if post(desk, "lost", "0") != 409 {
+						t.Fatal("upload response loss or durable replay not enforced")
+					}
+					rid := "commit"
+					if resume {
+						if post(desk, "commit", "0") != 409 {
+							t.Fatal("replayed committed notification")
+						}
+						rid = "resume"
+					}
+					if post(desk, rid, "0") != 204 {
+						t.Fatal("station registration failed", rid)
+					}
+					reading.Store(true)
+					check(t, run(ctx, "station-result", args, &fixed))
+					reading.Store(false)
+					return fixed
+				}
 				if post(desk, "bad", "00") != 400 || post(desk, "absent", "1") != 409 || post(desk, "final", "0") != 204 || post(desk, "final", "0") != 409 {
 					t.Fatal("collection request")
 				}
@@ -256,7 +328,7 @@ func testManagedCreate(t *testing.T, collect core.Media) {
 			}
 			task, err := lookup(ctx, p, first)
 			check(t, err)
-			if task.Intent.Task != first || task.Intent.Key != "my-task" {
+			if task.Intent.Task != first || task.Intent.Key != idem {
 				t.Fatal("wrong task")
 			}
 			if collect == core.Image {
@@ -278,6 +350,9 @@ func testManagedCreate(t *testing.T, collect core.Media) {
 						t.Fatal("duplicate or changed image")
 					}
 					version = fixed
+				}
+				if chain {
+					imageVersion = version
 				}
 				return
 			}
@@ -370,6 +445,9 @@ func testManagedCreate(t *testing.T, collect core.Media) {
 						t.Fatal("changed original version")
 					}
 					version = fixed
+					if managed {
+						continue
+					}
 					reading.Store(true)
 					var result string
 					check(t, run(ctx, "result", map[string]string{"origin": server.URL, "token": token, "account": account, "task": first}, &result))
@@ -425,7 +503,9 @@ func startDomainReader(t *testing.T, ctx context.Context, media core.Media, work
 	}
 	cfg := map[string]string{"account": account, "token": readToken, "project_url": projectURL, "project_token": projectToken}
 	if len(seed) == 1 {
-		cfg["call"], cfg["digest"] = seed[0]["call"], seed[0]["digest"]
+		for k, v := range seed[0] {
+			cfg[k] = v
+		}
 	}
 	check(t, json.NewEncoder(in).Encode(cfg))
 	lines := bufio.NewScanner(out)

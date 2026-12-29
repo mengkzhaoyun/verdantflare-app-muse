@@ -47,15 +47,31 @@ func TestMuseOriginalLocal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var puts atomic.Int32
+	managed := os.Getenv("MUSE_TEST_MANAGED_STATION") == "1"
+	var puts, lost atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPut {
 			puts.Add(1)
+			if managed {
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, r)
+				if rec.Code != http.StatusOK {
+					t.Errorf("upload failed %d", rec.Code)
+					w.WriteHeader(rec.Code)
+					return
+				}
+				// Discard the response after the service has persisted the original.
+				lost.Add(1)
+				panic(http.ErrAbortHandler)
+			}
 		}
 		handler.ServeHTTP(w, r)
 	}))
 	defer server.Close()
 	cmd := exec.CommandContext(ctx, "go", "test", "-count=1", "-v", "-run", "^TestProjectLoopback$", "./internal/channel")
+	if managed {
+		cmd = exec.CommandContext(ctx, "go", "test", "-count=1", "-v", "-run", "^TestManagedStationChain$", "./internal/workbench")
+	}
 	cmd.Dir = root
 	for _, item := range os.Environ() {
 		key, _, _ := strings.Cut(item, "=")
@@ -135,7 +151,14 @@ func TestMuseOriginalLocal(t *testing.T) {
 		wantImages, wantVideos, wantOrders = 4, 6, 9
 	}
 	wantVersions := wantImages + wantVideos
-	if rejected != 3*wantVersions || secondary != 1 {
+	wantSecondary := 1
+	if managed {
+		wantImages, wantVideos, wantOrders, wantVersions, wantSecondary = 1, 1, 2, 2, 0
+		if lost.Load() != 2 {
+			t.Fatal("expected two dropped upload replies")
+		}
+	}
+	if rejected != 3*wantVersions || secondary != wantSecondary {
 		t.Fatal("incomplete scope checks")
 	}
 	if images != wantImages || videos != wantVideos || orders != wantOrders || versions != wantVersions || uploads != wantVersions || int(puts.Load()) != wantVersions {

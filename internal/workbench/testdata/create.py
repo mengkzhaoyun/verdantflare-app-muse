@@ -30,10 +30,33 @@ os.environ[domain + "_ARTIFACT_ROOT"] = work
 os.environ[domain + "_PROJECT_SERVICE_URL"] = cfg["project_url"]
 os.environ[domain + "_PROJECT_SERVICE_TOKEN"] = cfg["project_token"]
 os.environ[prefix + "JOURNAL"] = str(Path(work) / "journal.db")
+
+
+def station_config():
+    import re
+    endpoint = os.environ["MUSE_TEST_STATION_URL"]
+    assert re.fullmatch(r"https://127[.]0[.]0[.]1:[0-9]+", endpoint)
+    cert = "-----BEGIN CERTIFICATE-----\n" + os.environ["MUSE_TEST_STATION_CERT"] + "\n-----END CERTIFICATE-----\n"
+    ca = Path(work) / (mode + ".pem")
+    ca.write_text(cert, encoding="ascii")
+    os.environ[domain + "_ARTIFACT_SERVICE_URL"] = endpoint
+    os.environ[domain + "_ARTIFACT_SERVICE_TOKEN"] = os.environ["MUSE_TEST_STATION_AUTH"]
+    os.environ["IMAGE_PROJECT_CA_FILE" if media == "image" else "VIDEO_ARTIFACT_CA_FILE"] = str(ca)
+    return cert
+
+
 if mode in ("lookup", "input", "frame"):
     import socket
 
-    if mode == "frame":
+    if mode == "frame" and cfg.get("version"):
+        from muse_task import TextScope
+        station_config()
+        os.environ[prefix+"FRAME_TOKEN"] = cfg["token"]
+        reader = muse_installation.image_frame_reader()
+        frame, source = reader.journal.select_frame(reader.store, scope=TextScope(org,user,project),
+            account=cfg["account"], artifact_id=cfg["version"], read_result=reader.read_result)
+        assert frame.sha256 == cfg["digest"] and source["id"] == cfg["call"]
+    elif mode == "frame":
         import sqlite3
         from contextlib import closing
         from unittest.mock import patch
@@ -127,7 +150,7 @@ os.environ["MUSE_ORIGIN"] = cfg["origin"]
 owner = dict(organization_id=org, user_id=user)
 store = server.tasks
 args = dict(model="muse-" + media + "-2", prompt="private lake", project_id=project,
-            idempotency_key="my-task", aspect_ratio="16:9")
+            idempotency_key=cfg.get("idem","my-task"), aspect_ratio="16:9")
 args["engine" if media == "image" else "route"] = "muse"
 if media == "video":
     args["duration_seconds"] = 5
@@ -140,7 +163,7 @@ def call(**changes):
 def allowed(sc, domain, account, key, model, digest):
     return ((sc.organization_id, sc.user_id, sc.project_id) == (org, user, project)
             and media == domain and account == cfg["account"]
-            and model == args["model"] and key == "my-task" and len(digest) == 64)
+            and model == args["model"] and key == args["idempotency_key"] and len(digest) == 64)
 
 
 def collect_slot(scope, task, account, data):
@@ -305,8 +328,62 @@ def register_video():
     print(json.dumps(fixed))
 
 
+async def managed_station():
+    import socket
+    import uvicorn
+
+    cert = station_config()
+    if mode == "station-result":
+        task = cfg["task"]
+        reply = await server.mcp.call_tool(media + ".result", dict(task_id=task))
+        assert not reply.is_error, reply.structured_content.get("error", {}).get("code")
+        body = reply.structured_content
+        assert body["task_id"] == task and body["project_id"] == project
+        assert body["artifact_id"] == store.get(task).artifact_id and body["artifact_id"].startswith("vfa1_")
+        if media == "video":
+            assert (body["media"]["duration_ms"], body["media"]["frames"]) == (5000,120)
+        else:
+            assert (body["width"], body["height"]) == (2048,1152)
+        if os.getenv("MUSE_TEST_ATOMIC") == "1":
+            sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "channel/testdata"))
+            from atomic_collection import collect
+            from muse_task import TextScope
+            collect(Path(work), TextScope(org, user, project), media, body, [body["artifact_id"]],
+                    cert, "44444444-4444-7444-8444-444444444444")
+            name = "image-0.webp" if media == "image" else "video.mp4"
+            original = "I5-iceland.webp" if media == "image" else "V4-iceland-original.mp4"
+            assert (Path(work) / "atomic" / name).read_bytes() == (
+                Path(os.environ["MUSE_LOCAL_FIXTURES"]) / original).read_bytes()
+            if media == "video":
+                assert (Path(work) / "muted-rejected").exists()
+        print(json.dumps(body["artifact_id"]))
+        return
+
+    os.environ.update(MUSE_STATION="station")
+    os.environ[prefix+"COLLECT_TOKEN"] = cfg["secret"]
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1",0))
+        config = uvicorn.Config(server.app, host="127.0.0.1", port=sock.getsockname()[1],
+                                proxy_headers=False, access_log=False, log_level="error", lifespan="off", ws="none")
+        http = uvicorn.Server(config)
+        async with server._muse_collection(server.app):
+            running = asyncio.create_task(http.serve(sockets=[sock]))
+            while not http.started:
+                if running.done():
+                    await running
+                    raise RuntimeError("notification service unavailable")
+                await asyncio.sleep(0.01)
+            print("http://127.0.0.1:" + str(sock.getsockname()[1]), flush=True)
+            await asyncio.to_thread(sys.stdin.readline)
+            http.should_exit = True
+            await running
+
+
 caller = server.CALLER.set(owner)
 try:
+    if mode in ("station-result","notify"):
+        asyncio.run(managed_station())
+        sys.exit()
     if mode == "register" and media == "image":
         from muse_task import TextScope
         collect_slot(TextScope(org, user, project), cfg["task"], cfg["account"],
@@ -319,7 +396,7 @@ try:
     assert call().is_error
     server.mcp.muse_host = text_host(media, allowed=allowed)
     if "frame" in cfg:
-        version = "vfa1_11111111-1111-7111-8111-111111111111"
+        version = cfg.get("version") or "vfa1_11111111-1111-7111-8111-111111111111"
         resolve = muse_installation.frame_selector(cfg["frame"], cfg["frame_token"])
         ref = dict(artifact_id=version, purpose="first_frame")
         args["references"] = dict(images=[ref])
@@ -327,7 +404,7 @@ try:
         server.mcp.muse_host = text_host(media, allowed=allowed, select_frame=resolve)
         assert call(references=dict(images=[ref, ref])).is_error
         assert call(references=dict(images=[dict(ref, purpose="last_frame")])).is_error
-        assert call(references=dict(images=[dict(ref, artifact_id=version[:-1]+"2")])).is_error
+        assert call(references=dict(images=[dict(ref, artifact_id=version[:-1]+("2" if version[-1] != "2" else "3"))])).is_error
         assert call(references=dict(images=[dict(ref, sha256=cfg["frame"])])).is_error
         assert call(image_output=dict(slot=0)).is_error
     assert call(channel_account_id="other").is_error
