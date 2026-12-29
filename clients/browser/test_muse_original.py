@@ -7,6 +7,7 @@ import unittest
 
 from playwright.sync_api import sync_playwright
 from muse_composer import ComposerStopped, Trace
+from muse_response import mounted_activity
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 from muse_original import measure_original, read_viewer, transfer_original
 
@@ -22,6 +23,62 @@ class ViewerTests(unittest.TestCase):
                    body='<input type=file><div role=dialog></div>')
                    if r.request.url == "https://muse.ai/" else r.abort())
         page.goto("https://muse.ai/")
+
+    def activity(self, media, trace):
+        self.page.evaluate("""([media,message,execution,job]) => {
+          const image = media==='image';
+          const row = document.createElement('section');
+          row.dataset.messageId = message;
+          const child = row.appendChild(document.createElement('span'));
+          child.__reactFiberTest = {memoizedProps:{msg:{role:'user',id:message,messageId:message,
+            rootMessageExecutionId:execution,content:'fixture prompt'}}};
+          document.body.append(row);
+          if (!image) {
+            const reply = document.createElement('section');
+            const id = '00000000-0000-4000-8000-000000000005';
+            reply.dataset.messageId = id;
+            reply.appendChild(document.createElement('span')).__reactFiberTest = {memoizedProps:{
+              msg:{role:'assistant',id,messageId:id,rootMessageExecutionId:execution,content:job}}};
+            document.body.append(reply);
+          }
+          const button = document.body.appendChild(document.createElement('button'));
+          const id = 'activity_thread:00000000-0000-4000-8000-000000000004';
+          const call = image ? job : 'call_'+'2'.repeat(32);
+          const prefix = image ? 'ga-root-tool-' : 'ga-root-subagent-dispatch-';
+          const step = {id:prefix+execution+'-'+call,kind:'tool_call',agent_id:'owner',
+            action_index:1,subject_id:call,status:'SUCCESS'};
+          const details = {goal:{id},activity_thread_agent_id:'owner',goal_action_count:1,
+            goal_actions:[step],goal_actions_has_more:false,finish_status:{status:'success'}};
+          button.__reactFiberTest = {stateNode:null,memoizedProps:{action:{
+            type:'goal',message_id:id,status:'success',details}}};
+        }""", [media, trace.message, trace.execution, trace.job])
+
+    def test_video_reply_cannot_supply_or_replace_project(self):
+        trace = Trace("thread", "00000000-0000-4000-8000-000000000001",
+                      "00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000003")
+        self.activity("video", trace)
+        def lookup(job):
+            return mounted_activity(self.page, "video", Trace(trace.thread, trace.message, trace.execution, job),
+                                    "fixture prompt", current=lambda _: True)
+        self.assertEqual(set(lookup(trace.job)), {"goal", "status", "delegate"})
+        self.assertIsNone(lookup(trace.message))
+        self.assertIsNone(lookup("call_"+"2"*32))
+        self.page.evaluate("document.querySelectorAll('span')[1].__reactFiberTest.memoizedProps.msg.content += ' ' + " +
+                           "document.querySelectorAll('span')[1].__reactFiberTest.memoizedProps.msg.content")
+        self.assertIsNone(lookup(trace.job))
+
+    def test_activity_guard(self):
+        trace = Trace("thread", "00000000-0000-4000-8000-000000000001",
+                      "00000000-0000-4000-8000-000000000002", "call_"+"1"*32)
+        self.activity("image", trace)
+        def lookup(value=trace, current=lambda thread: thread == "thread"):
+            return mounted_activity(self.page, "image", value, "fixture prompt", current=current)
+        self.assertEqual(lookup()["call"], trace.job)
+        self.assertIsNone(lookup(Trace(trace.thread, trace.message, trace.execution, "call_"+"0"*32)))
+        checks = iter([True, False])
+        self.assertIsNone(lookup(current=lambda _: next(checks)))
+        self.page.evaluate("document.body.append(document.querySelector('section').cloneNode(true))")
+        self.assertIsNone(lookup())
 
     def mounted(self, media):
         image = media == "image"
@@ -44,7 +101,14 @@ class ViewerTests(unittest.TestCase):
           el.src = URL.createObjectURL(document.querySelector('input').files[0]);
           await ready;
         }""", ["img" if image else "video", job])
+        self.activity(media, trace)
         def identify(element):
+            link = mounted_activity(self.page, media, trace, "fixture prompt",
+                                    current=lambda thread: thread == "thread")
+            if not link or link["status"] != "success":
+                return None
+            if not image and ("call" in link or link.get("delegate") != "call_"+"2"*32):
+                return None
             return trace if element.get_attribute("data-job") == job else None
         return trace, identify, data
 
