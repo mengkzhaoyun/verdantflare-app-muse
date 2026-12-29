@@ -13,7 +13,7 @@ from muse_output import register, _uuid7
 from muse_project import ProjectMismatch
 
 
-def check_registration(work, store, scope, task, domain, account, data, slot, total):
+def check_registration(work, store, scope, task, domain, account, data, slot, total, *, journal_name="host.db"):
     image = domain == "image"
     owner = dict(user_id=scope.user_id, organization_id=scope.organization_id)
     path = work / (domain + str(slot) + ".json")
@@ -107,13 +107,13 @@ def check_registration(work, store, scope, task, domain, account, data, slot, to
         client = httpx.Client(base_url="https://station.invalid", transport=httpx.MockTransport(send))
     with client:
         def save(content=data, allowed=True):
-            return register(ProjectJournal(work / "host.db"), store, client, media=domain,
+            return register(ProjectJournal(work / journal_name), store, client, media=domain,
                             task=task, scope=scope, account=account, slot=slot, data=content,
                             authorize=lambda s, m, t: allowed and (s, m, t) == (scope, domain, task))
 
         for field in ("organization_id", "user_id", "project_id"):
             try:
-                register(ProjectJournal(work / "host.db"), store, client, media=domain, task=task,
+                register(ProjectJournal(work / journal_name), store, client, media=domain, task=task,
                          scope=replace(scope, **{field: _uuid7()}), account=account, slot=slot,
                          data=data, authorize=lambda *args: True)
             except ProjectMismatch:

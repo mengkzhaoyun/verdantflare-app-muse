@@ -452,6 +452,10 @@ class ViewerTests(unittest.TestCase):
         self.queued_viewer(media)
         binding = dict(scope=dict(organization_id="org", user_id="owner", project_id="project"),
                        intent=dict(idempotency_key="socket"))
+        if os.getenv("TEST_FRAME_SCOPE"):
+            import json
+            org, user, project = json.loads(os.environ["TEST_FRAME_SCOPE"])
+            binding["scope"] = dict(organization_id=org, user_id=user, project_id=project)
         scope = _scope_id(binding["scope"])
         with TemporaryDirectory() as tmp:
             owner = Controller(root or Path(tmp), Mock(), lambda: True)

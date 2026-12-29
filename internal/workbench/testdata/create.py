@@ -24,7 +24,8 @@ assert Path(muse_installation.__file__).resolve().parent == client.resolve()
 
 domain = media.upper()
 prefix = "MUSE_" + domain + "_"
-os.environ.update(MUSE_ORG="org", MUSE_USER="owner", MUSE_PROJECT="project", MUSE_ACCOUNT=cfg["account"])
+org, user, project = json.loads(os.getenv("TEST_FRAME_SCOPE", '["org","owner","project"]'))
+os.environ.update(MUSE_ORG=org, MUSE_USER=user, MUSE_PROJECT=project, MUSE_ACCOUNT=cfg["account"])
 os.environ[domain + "_ARTIFACT_ROOT"] = work
 os.environ[domain + "_PROJECT_SERVICE_URL"] = cfg["project_url"]
 os.environ[domain + "_PROJECT_SERVICE_TOKEN"] = cfg["project_token"]
@@ -45,15 +46,15 @@ if mode in ("lookup", "input", "frame"):
 
         os.environ[prefix+"FRAME_TOKEN"] = cfg["token"]
         store = TaskStore.from_environment()
-        owner = dict(user_id="owner", organization_id="org")
-        params = dict(model="muse-image-2", engine="muse", project_id="project", prompt="source image")
+        owner = dict(user_id=user, organization_id=org)
+        params = dict(model="muse-image-2", engine="muse", project_id=project, prompt="source image")
         with patch("src.tasks.uuid.uuid4", return_value=UUID("11111111-1111-4111-8111-111111111111")):
-            task = store.create("project", "image-source", "muse", dict(params, channel_authority=owner),
+            task = store.create(project, "image-source", "muse", dict(params, channel_authority=owner),
                                 params["model"]).task_id
         expected = Orders._intent(task=task, account=cfg["account"], key="image-source",
                                   operation="generate", model=params["model"], parameters=params)
         journal = ProjectJournal(os.environ[prefix+"JOURNAL"])
-        journal.prepare(store, scope=TextScope("org","owner","project"), media="image",
+        journal.prepare(store, scope=TextScope(org,user,project), media="image",
                         account=cfg["account"], expected=expected)
         ref = dict(version_id="11111111-1111-7111-8111-111111111111", artifact_id="image-artifact")
         outputs = [dict(content_ref=ref, sha256=cfg["digest"], write_id="write", upload_id="upload",
@@ -62,7 +63,7 @@ if mode in ("lookup", "input", "frame"):
         store.sync_muse_history(task, lambda _: ("completed", "muse_registered", outputs))
         with closing(sqlite3.connect(journal.path)) as db, db:
             db.execute("INSERT INTO muse_project_receipts VALUES(?,?,?,?,?,?,?,?)",
-                       ("org","image",task,cfg["call"],cfg["account"],"parent-job","succeeded",""))
+                       (org,"image",task,cfg["call"],cfg["account"],"parent-job","succeeded",""))
             db.execute("INSERT INTO muse_project_results VALUES(?,?,?)", (cfg["call"],0,cfg["digest"]))
             db.execute("""INSERT INTO muse_uploads(call_id,slot,write_id,upload,artifact,version,ref)
                           VALUES(?,?,?,?,?,?,?)""", (cfg["call"],0,"write","upload",ref["artifact_id"],
@@ -72,7 +73,7 @@ if mode in ("lookup", "input", "frame"):
         reader = muse_installation.image_frame_reader()
         from src.content_rating import ContentRatingStore
         ratings = ContentRatingStore(store.db_path, domain="image")
-        identity = dict(version_id="vfa1_" + ref["version_id"], project_id="project", actor_user_id="owner")
+        identity = dict(version_id="vfa1_" + ref["version_id"], project_id=project, actor_user_id=user)
         reader.read_result(task, 0)
         ratings.mark_rating(**identity)
         try:
@@ -121,9 +122,9 @@ if mode == "cancel":
 assert cfg["origin"].startswith("http://127.0.0.1:")
 os.environ[prefix + "TOKEN"] = cfg["token"]
 os.environ["MUSE_ORIGIN"] = cfg["origin"]
-owner = dict(organization_id="org", user_id="owner")
+owner = dict(organization_id=org, user_id=user)
 store = server.tasks
-args = dict(model="muse-" + media + "-2", prompt="private lake", project_id="project",
+args = dict(model="muse-" + media + "-2", prompt="private lake", project_id=project,
             idempotency_key="my-task", aspect_ratio="16:9")
 args["engine" if media == "image" else "route"] = "muse"
 if media == "video":
@@ -135,13 +136,71 @@ def call(**changes):
 
 
 def allowed(sc, domain, account, key, model, digest):
-    return ((sc.organization_id, sc.user_id, sc.project_id) == ("org", "owner", "project")
+    return ((sc.organization_id, sc.user_id, sc.project_id) == (org, user, project)
             and media == domain and account == cfg["account"]
             and model == args["model"] and key == "my-task" and len(digest) == 64)
 
 
+def register_video():
+    from hashlib import sha256
+    from unittest.mock import patch
+    import httpx
+    from app import film_archive
+    from muse_journal import ProjectJournal
+    from muse_managed import managed_reader
+    from muse_task import TextScope
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "channel/testdata"))
+    from station import check_registration
+
+    assert media == "video" and not os.getenv("MUSE_TEST_STATION_URL")
+    task, account = cfg["task"], cfg["account"]
+    scope = TextScope(org, user, project)
+    identity = dict(scope=scope, account=account, task=task)
+    journal = ProjectJournal(os.environ[prefix+"JOURNAL"])
+    fixtures = Path(os.environ["MUSE_LOCAL_FIXTURES"])
+    with managed_reader(origin=cfg["origin"], token=cfg["token"], media=media, scope=scope) as reader:
+        data = journal.result(store, reader, **identity)
+    assert data == (fixtures / "V4-iceland-original.mp4").read_bytes()
+    review = journal.compare_first_frame(store, **identity, source=(fixtures / "I5-iceland.webp").read_bytes(),
+                                         video=data, authorize=lambda s,m,t: (s,m,t) == (scope,media,task))
+    print("First frame SSIM", review["ssim"], file=sys.stderr)
+    check_registration(Path(work), store, scope, task, media, account, data, 0, 1, journal_name="journal.db")
+    station = json.loads((Path(work) / "video0.json").read_text())
+    fixed = "vfa1_" + station["version_id"]
+
+    def resolve(req):
+        assert req.method == "POST" and str(req.url) == "https://station.invalid/v2/artifacts/media/resolve"
+        assert json.loads(req.content) == dict(project_id=project, artifact_id=fixed)
+        assert req.headers["X-User-Id"] == user and req.headers["X-Organization-Id"] == org
+        return httpx.Response(200, json=dict(station, size=len(data), sha256=sha256(data).hexdigest(),
+                                             organization_id=org, created_by=user))
+
+    def read():
+        return asyncio.run(server.mcp.call_tool("video.result", dict(task_id=task)))
+
+    os.environ.update(VIDEO_ARTIFACT_SERVICE_TOKEN="fixture", VIDEO_ARTIFACT_SERVICE_URL="https://station.invalid")
+    with patch.object(film_archive, "_client", side_effect=lambda: httpx.Client(transport=httpx.MockTransport(resolve))):
+        server.CALLER.set(dict(owner, user_id="other"))
+        denied = read()
+        assert denied.is_error and fixed not in str(denied.structured_content)
+        server.CALLER.set(owner)
+        status = asyncio.run(server.mcp.call_tool("video.status", dict(project_id=project, idempotency_key="my-task")))
+        assert not status.is_error and status.structured_content["task_id"] == task
+        assert status.structured_content["status"] == "succeeded"
+        reply = read()
+        assert not reply.is_error, reply.structured_content.get("error", {}).get("code")
+        body = reply.structured_content
+        assert body["task_id"] == task and body["artifact_id"] == fixed
+        assert body["media"]["sha256"] == sha256(data).hexdigest()
+        assert not any(v in json.dumps(body) for v in (account, cfg["token"], "content_ref", "private lake"))
+    print(json.dumps(fixed))
+
+
 caller = server.CALLER.set(owner)
 try:
+    if mode == "register":
+        register_video()
+        sys.exit()
     assert call().is_error
     server.mcp.muse_host = text_host(media, allowed=allowed)
     if "frame" in cfg:

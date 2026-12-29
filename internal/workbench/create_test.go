@@ -54,6 +54,10 @@ func testManagedCreate(t *testing.T, withFrame bool) {
 			}
 			proof := fmt.Sprintf("%x", sha256.Sum256([]byte(key())))
 			if withFrame {
+				sc = core.Scope{Org: "11111111-1111-7111-8111-111111111111", User: "22222222-2222-7222-8222-222222222222", Project: "33333333-3333-7333-8333-333333333333"}
+				ids, _ := json.Marshal([]string{sc.Org, sc.User, sc.Project})
+				t.Setenv("TEST_FRAME_SCOPE", string(ids))
+				t.Setenv("MUSE_TEST_STATION_URL", "")
 				proof = "2183e51b628725b7f9e177be0575704c03cf625a6a8002ade381f7bb1bb2bb66"
 			}
 			identity, _ := json.Marshal([]string{"muse-orders-v1", sc.Org, sc.User, sc.Project, proof})
@@ -79,12 +83,15 @@ func testManagedCreate(t *testing.T, withFrame bool) {
 			}
 			projectToken := key()
 			var projectCalls, denyAt atomic.Int32
+			var reading atomic.Bool
 			project := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var body map[string]any
 				if r.Method != "POST" || r.URL.RequestURI() != "/internal/v1/project/open" ||
 					r.Header.Get("Authorization") != "Bearer "+projectToken || r.Header.Get("X-Organization-Id") != sc.Org ||
 					r.Header.Get("X-Request-Id") == "" || json.NewDecoder(r.Body).Decode(&body) != nil ||
-					len(body) != 2 || body["project_id"] != sc.Project || body["require_write"] != true {
+					body["project_id"] != sc.Project ||
+					(reading.Load() && len(body) != 1) ||
+					(!reading.Load() && (len(body) != 2 || body["require_write"] != true)) {
 					t.Error("wrong project service identity or permission")
 					w.WriteHeader(403)
 					return
@@ -269,6 +276,16 @@ func testManagedCreate(t *testing.T, withFrame bool) {
 					t.Fatal("frame receipt or duplicate submission")
 				}
 				checkFrameRecovery(t, ctx, db, sc, c, cfg.RecoveryConfig, socket, verify, call, work, &projectCalls, &denyAt)
+				reading.Store(true)
+				var version string
+				for range 2 {
+					var fixed string
+					check(t, run(ctx, "register", map[string]string{"origin": server.URL, "token": token, "account": account, "task": first}, &fixed))
+					if fixed == "" || version != "" && version != fixed {
+						t.Fatal("changed original version")
+					}
+					version = fixed
+				}
 				if posts.Load() != 1 {
 					t.Fatal("recovery resubmitted")
 				}

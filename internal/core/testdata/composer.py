@@ -22,7 +22,9 @@ from playwright.sync_api import sync_playwright
 
 
 def run(pw, root, media):
-    scope = sha256(b'["org","owner","project"]').hexdigest()
+    ids = os.getenv("TEST_FRAME_SCOPE", '["org","owner","project"]')
+    org, user, project = json.loads(ids)
+    scope = sha256(ids.encode()).hexdigest()
     folder = root / scope
     (folder / "profile").mkdir(parents=True)
     owner = Controller(root, Viewer(), lambda: True)
@@ -78,13 +80,14 @@ def run(pw, root, media):
     first_frame = sys.argv[2] == "first-frame"
     recovering = len(sys.argv) == 6 and sys.argv[5] == "recover"
     if recovering or first_frame:
-        identity = json.dumps(["muse-orders-v1", "org", "owner", "project", proof], separators=(",", ":"))
+        identity = json.dumps(["muse-orders-v1", org, user, project, proof], separators=(",", ":"))
         account = "muse_" + sha256(identity.encode()).hexdigest()
     else:
         account = input()
     if sys.argv[2] == "stored":
         from stored import stores
-        store, journal, scope_obj = stores(media, Path(sys.argv[3]))
+        store, journal, _ = stores(media, Path(sys.argv[3]))
+        scope_obj = TextScope(org, user, project)
         first = "请生成一张图片。画面比例 16:9。" if media == "image" else "请生成一段视频。画面比例 16:9。时长 5 秒。"
         payload["message"] = first + "\n冰岛湖面，薄雾随风飘动。"
         if os.getenv("TEST_FRAME_CREATE"):
@@ -99,7 +102,7 @@ def run(pw, root, media):
 
                 from muse_input import text_loader
                 cfg = json.loads(os.environ.pop("TEST_INPUT_READER"))
-                load = text_loader(organization="org", user="owner", project="project",
+                load = text_loader(organization=org, user=user, project=project,
                                    account=account, media=media, **cfg)
 
                 serve_submission(owner, sys.stdin.buffer, sys.stdout.buffer, load=load, observe=observe)
