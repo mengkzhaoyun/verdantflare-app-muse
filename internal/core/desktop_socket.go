@@ -1,0 +1,68 @@
+package core
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"time"
+)
+
+// CollectBoundOriginal is private to the gateway. Only the already authorized
+// order supplies the job. No URLs, prompts or account credentials are sent.
+func (s *Store) CollectBoundOriginal(ctx context.Context, r Request) error {
+	return s.collectBoundOriginal(ctx, r, "/run/muse/original.sock")
+}
+
+func (s *Store) collectBoundOriginal(ctx context.Context, r Request, path string) error {
+	return s.CollectDesktopStream(ctx, r, func(ctx context.Context, job WebsiteJob) (io.ReadWriteCloser, error) {
+		c, err := s.ByKey(ctx, r.Scope, r.Key)
+		if err != nil {
+			return nil, err
+		}
+		if c.Job != job.Job || c.Account != job.Account || c.Media != job.Media {
+			return nil, ErrConflict
+		}
+		verifier := desktopCollection{store: s, binding: c.Binding(r.Scope)}
+		dialer := net.Dialer{Timeout: 5 * time.Second}
+		conn, err := dialer.DialContext(ctx, "unix", path)
+		if err != nil {
+			return nil, err
+		}
+		ok := false
+		cancel := context.AfterFunc(ctx, func() { conn.Close() })
+		defer func() {
+			cancel()
+			if !ok {
+				conn.Close()
+			}
+		}()
+		if err = conn.SetDeadline(time.Now().Add(3 * time.Minute)); err != nil {
+			return nil, err
+		}
+		identity, _ := json.Marshal([]string{r.Org, r.User, r.Project})
+		request := []string{"collect-v1", hash(identity), string(job.Media), r.Key, job.Job}
+		if err = json.NewEncoder(conn).Encode(request); err != nil {
+			return nil, err
+		}
+		stream := originalTransfer{in: bufio.NewReaderSize(conn, 4096)}
+		seen, extra, err := stream.header(ctx, "verify-v1", job.Media)
+		if err != nil {
+			return nil, err
+		}
+		if len(extra) != 0 || stream.in.Buffered() != 0 {
+			return nil, ErrInvalid
+		}
+		if err = verifier.verify(ctx, job, seen); err != nil {
+			return nil, err
+		}
+		if n, err := conn.Write([]byte{1}); err != nil {
+			return nil, err
+		} else if n != 1 {
+			return nil, io.ErrShortWrite
+		}
+		ok = true
+		return conn, nil
+	})
+}

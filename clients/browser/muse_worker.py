@@ -151,7 +151,7 @@ def _collect_original(owner, scope, media, trace, text, check_account, in_thread
     from muse_response import mounted_activity
 
     if (not isinstance(trace, Trace) or not trace.matches(media) or not callable(in_thread)
-            or not callable(check_account) or not isinstance(text, str) or not text.strip()):
+            or not callable(check_account) or not (callable(text) or isinstance(text, str) and text.strip())):
         raise ComposerStopped("invalid_original")
     with _owner_page(owner, scope, check_account) as (page, proof, active):
         stopped = False
@@ -189,6 +189,10 @@ def _collect_original(owner, scope, media, trace, text, check_account, in_thread
         if response is None or not response.ok or page.url != HOME:
             raise ComposerStopped("original_unavailable")
         page.locator("[data-message-id]").first.wait_for(state="attached", timeout=7000)
+        if callable(text):
+            text = text(page, proof, active)
+            if not isinstance(text, str) or not text.strip():
+                raise ComposerStopped("original_receipt_mismatch")
         link = wait_for(lambda: mounted_activity(page, media, trace, text, current=current))
         if link["status"] != "success":
             raise ComposerStopped("original_pending")

@@ -17,17 +17,26 @@ def _scope_id(scope):
 
 def _receipt_file(owner, media, binding):
     scope = _scope_id(binding["scope"])
+    return _locator_path(owner, scope, media, binding["intent"]["idempotency_key"])
+
+
+def _locator_path(owner, scope, media, key):
     if scope != owner.scope or media not in ("image", "video"):
         raise ComposerStopped("scope_changed")
     folder = owner.root / scope
     if folder.is_symlink() or not folder.is_dir():
         raise ComposerStopped("binding_required")
-    key = binding["intent"]["idempotency_key"]
     name = sha256(json.dumps([media, key], separators=(",", ":")).encode()).hexdigest()
     return folder / ("receipt-" + name + ".json")
 
 
-def _receipt_bytes(media, binding, message, proof, trace):
+def _message_tag(proof, scope, media, key, fields, message):
+    material = json.dumps(["muse-original-v1", scope, media, key, fields, message],
+                          separators=(",", ":"), allow_nan=False).encode()
+    return hmac.digest(bytes.fromhex(proof), material, "sha256").hex()
+
+
+def _receipt_bytes(media, binding, message, proof, trace, *, legacy=False):
     if (not isinstance(proof, str) or not re.fullmatch("[a-f0-9]{64}", proof)
             or not isinstance(trace, Trace) or not trace.matches(media)):
         raise ComposerStopped("invalid_receipt")
@@ -35,7 +44,11 @@ def _receipt_bytes(media, binding, message, proof, trace):
     material = json.dumps(["muse-browser-receipt-v1", media, binding, message, fields],
                           sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     tag = hmac.digest(bytes.fromhex(proof), material, "sha256").hex()
-    return json.dumps([*fields, tag], separators=(",", ":")).encode("ascii")
+    record = [*fields, tag]
+    if not legacy:
+        record.append(_message_tag(proof, _scope_id(binding["scope"]), media,
+                                   binding["intent"]["idempotency_key"], fields, message))
+    return json.dumps(record, separators=(",", ":")).encode("ascii")
 
 
 def _save_receipt(owner, media, binding, message, proof, trace):
@@ -64,9 +77,9 @@ def stored_trace(owner, task, message, proof, *, expected_job=None):
             data = stream.read(2049)
         if len(data) > 2048:
             raise ValueError
-        thread, msg, execution, job, _ = json.loads(data)
+        thread, msg, execution, job, *tags = json.loads(data)
         trace = Trace(thread, msg, execution, job)
-        expected = _receipt_bytes(task.media, binding, message, proof, trace)
+        expected = _receipt_bytes(task.media, binding, message, proof, trace, legacy=len(tags) == 1)
         if (not hmac.compare_digest(data, expected)
                 or (expected_job is not None and job != expected_job)):
             raise ValueError
@@ -238,3 +251,78 @@ def dispatch_task(owner, task, *, reload_task, render, observe, stream,
             stream.send([proof, "done", receipt.job])
         except Exception:
             raise AcceptanceUnknown("submission_unknown") from None
+
+
+# A separate private socket keeps manual takeover responsive during collection.
+# It cannot start submissions or bind accounts. The caller must first prove the
+# full trace against the accepted ledger record before any viewer is opened.
+def serve_original(owner, source, sink):
+    from muse_worker import collect_original
+    line = source.readline(2049)
+    if len(line) > 2048 or not line.endswith(b"\n"):
+        raise ComposerStopped("invalid_original")
+    version, scope, media, key, job = json.loads(line)
+    if (version != "collect-v1" or not re.fullmatch("[0-9a-f]{64}", scope)
+            or not re.fullmatch("[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,191}", key)):
+        raise ComposerStopped("invalid_original")
+    path = _locator_path(owner, scope, media, key)
+    if path.is_symlink() or not path.is_file():
+        raise ComposerStopped("receipt_unavailable")
+    with path.open("rb") as stream:
+        data = stream.read(2049)
+    if len(data) > 2048:
+        raise ComposerStopped("invalid_original")
+    thread, msg, execution, saved, _, tag = json.loads(data)
+    trace = Trace(thread, msg, execution, saved)
+    if not trace.matches(media) or job != saved:
+        raise ComposerStopped("original_receipt_mismatch")
+    fields = [thread, msg, execution, saved]
+    accepted = None
+
+    def check(proof):
+        nonlocal accepted
+        if accepted is None:
+            event = ["verify-v1", media, proof, *fields]
+            sink.write(json.dumps(event, separators=(",", ":")).encode("ascii") + b"\n")
+            sink.flush()
+            if source.read(1) != b"\x01":
+                return False
+            accepted = proof
+        if proof != accepted or path.is_symlink() or not path.is_file():
+            return False
+        with path.open("rb") as stream:
+            return stream.read(2049) == data
+
+    def message(page):
+        return page.evaluate("""([id,execution])=>{
+          const rows=[...document.querySelectorAll('[data-message-id]')].filter(n=>n.dataset.messageId===id);
+          if(rows.length!==1) return null;
+          const texts=new Set();
+          for(const el of rows[0].querySelectorAll('*')){
+            const keys=Object.keys(el).filter(k=>k.startsWith('__reactFiber'));
+            if(keys.length!==1) continue;
+            for(let n=el[keys[0]],i=0;n&&n.stateNode!==rows[0]&&i<48;n=n.return,i++){
+              const m=n.memoizedProps?.msg;
+              if(!m) continue;
+              if(m.role!=='user'||m.id!==id||m.messageId!==id||
+                 m.rootMessageExecutionId!==execution||typeof m.content!=='string') return null;
+              texts.add(m.content);
+            }
+          }
+          return texts.size===1?[...texts][0]:null;
+        }""", [msg, execution])
+
+    def verified_text(page, proof, active):
+        if not active():
+            return None
+        value = message(page)
+        if value and hmac.compare_digest(tag, _message_tag(proof, scope, media, key, fields, value)):
+            return value
+        return None
+
+    def in_thread(page, expected):
+        return (expected == thread and accepted is not None
+                and verified_text(page, accepted, lambda: True) is not None)
+
+    collect_original(owner, scope, media=media, trace=trace, text=verified_text, check_account=check,
+                     in_thread=in_thread, source=source, sink=sink)

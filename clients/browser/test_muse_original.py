@@ -280,6 +280,37 @@ class ViewerTests(unittest.TestCase):
                 self.assertTrue(payload[:len(data)] == data)
                 self.assertTrue(payload[len(data):].startswith(b'["complete-v1"'))
 
+    def serve(self, media):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock, patch
+        from muse_dispatch import _scope_id, _save_receipt, serve_original
+        from muse_desktop import Controller
+        trace, _, _ = self.mounted(media)
+        self.queued_viewer(media)
+        binding = dict(scope=dict(organization_id="org", user_id="owner", project_id="project"),
+                       intent=dict(idempotency_key="socket"))
+        scope = _scope_id(binding["scope"])
+        with TemporaryDirectory() as tmp:
+            owner = Controller(Path(tmp), Mock(), lambda: True)
+            folder = owner.root / scope
+            (folder / "profile").mkdir(parents=True)
+            owner.handle("status", dict(scope=scope))
+            owner.salt = "00"*32
+            owner.viewer.address.return_value = "sample@example.invalid"
+            owner.observe("check", folder)
+            proof = owner.observe("confirm", folder)
+            _save_receipt(owner, media, binding, "fixture prompt", proof, trace)
+            with patch("muse_worker.Viewer") as factory, patch.object(self.page, "goto") as goto:
+                goto.return_value.ok = True
+                viewer = factory.return_value
+                viewer.linked = None
+                viewer.home = self.page
+                viewer.browser.pages = [self.page]
+                viewer.address.return_value = "sample@example.invalid"
+                serve_original(owner, sys.stdin.buffer, sys.stdout.buffer)
+                viewer.stop.assert_called_once()
+                self.assertIsNone(owner.worker_cancel)
+
     def extract(self, media):
         trace, identify, data = self.mounted(media)
         result = read_viewer(self.page, media, trace, current=lambda: True, identify=identify,
@@ -343,11 +374,14 @@ class ViewerTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] in (["image"], ["video"]):
+    if sys.argv[1:] in (["image"], ["video"], ["socket","image"], ["socket","video"]):
         test = ViewerTests()
         try:
             test.setUp()
-            test.extract(sys.argv[1])
+            if sys.argv[1] == "socket":
+                test.serve(sys.argv[2])
+            else:
+                test.extract(sys.argv[1])
         finally:
             test.doCleanups()
     else:

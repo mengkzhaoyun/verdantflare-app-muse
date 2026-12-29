@@ -432,7 +432,22 @@ class Request(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class OriginalRequest(socketserver.StreamRequestHandler):
+    def handle(self):
+        try:
+            self.connection.settimeout(120)
+            self.server.collect(self.server.owner, self.rfile, self.wfile)
+        except Exception:
+            # No request contents, paths or account data in server logs.
+            return
+
+
 if __name__ == "__main__":
+    import sys
+    # The image starts this file with -I. Import only the image-owned modules.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    sys.modules["muse_desktop"] = sys.modules[__name__]
+    from muse_dispatch import serve_original
     os.umask(0o077)
     os.environ.update(HOME="/tmp", DISPLAY=":1")
     CONTROL.unlink(missing_ok=True)
@@ -440,9 +455,19 @@ if __name__ == "__main__":
     with socketserver.UnixStreamServer(str(CONTROL), Request) as server:
         server.timeout = 2
         server.owner = Controller(Path("/profiles"), Viewer())
-        try:
-            while True:
-                server.handle_request()
-                server.owner.expire()
-        finally:
-            server.owner.close()
+        original = CONTROL.with_name("original.sock")
+        original.unlink(missing_ok=True)
+        with socketserver.UnixStreamServer(str(original), OriginalRequest) as reader:
+            reader.owner, reader.collect = server.owner, serve_original
+            worker = threading.Thread(target=reader.serve_forever, daemon=True)
+            worker.start()
+            try:
+                while True:
+                    server.handle_request()
+                    server.owner.expire()
+            finally:
+                with server.owner.gate:
+                    if server.owner.worker_cancel is not None:
+                        server.owner.worker_cancel.set()
+                server.owner.close()
+                original.unlink(missing_ok=True)

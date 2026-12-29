@@ -172,6 +172,12 @@ func (q *DesktopQueue) Collect(ctx context.Context, media core.Media, taskID, ke
 	return q.collect(ctx, media, taskID, key, func(r core.Request) error { return q.store.CollectDesktop(ctx, r, reader) })
 }
 
+// CollectBoundOriginal resolves the domain task before opening the fixed
+// installation socket. It is not exposed as a public request handler.
+func (q *DesktopQueue) CollectBoundOriginal(ctx context.Context, media core.Media, taskID, key string) error {
+	return q.collect(ctx, media, taskID, key, func(r core.Request) error { return q.store.CollectBoundOriginal(ctx, r) })
+}
+
 func (q *DesktopQueue) CollectStream(ctx context.Context, media core.Media, taskID, key string, open core.OpenOriginal) error {
 	return q.collect(ctx, media, taskID, key, func(r core.Request) error { return q.store.CollectDesktopStream(ctx, r, open) })
 }
