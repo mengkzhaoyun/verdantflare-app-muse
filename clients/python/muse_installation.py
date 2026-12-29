@@ -8,7 +8,7 @@ import ssl
 import httpx
 
 from muse_journal import IntentReader, ProjectJournal
-from muse_lookup import TextIntentReader
+from muse_lookup import TextIntentReader, TextInputReader
 from muse_managed import ManagedTextHost, _binding
 from muse_orders import Orders
 from muse_task import TextScope
@@ -25,7 +25,7 @@ def _config(media, role):
     credentials = [domain + "_PROJECT_SERVICE_TOKEN", "MUSE_MANAGEMENT_TOKEN"]
     for other in ("IMAGE", "VIDEO"):
         credentials.extend("MUSE_" + other + "_" + name
-                           for name in ("TOKEN", "LOOKUP_TOKEN", "BUDGET_TOKEN"))
+                           for name in ("TOKEN", "LOOKUP_TOKEN", "BUDGET_TOKEN", "INPUT_TOKEN"))
     if (not token or any(token == env.get(k) for k in credentials if k != key)
             or not env.get(domain + "_PROJECT_SERVICE_TOKEN")
             or not env.get(domain + "_PROJECT_SERVICE_URL")):
@@ -64,8 +64,8 @@ class _ImageReader:
             return TaskRecord.from_row(row)
 
 
-def _reader(media):
-    path, scope, account, token = _config(media, "LOOKUP_TOKEN")
+def _reader(media, *, submission=False):
+    path, scope, account, token = _config(media, "INPUT_TOKEN" if submission else "LOOKUP_TOKEN")
     if media == "image":
         from src.channel_authority import authorize, create_client
         from src.tasks import TaskStore
@@ -103,8 +103,9 @@ def _reader(media):
         with create_client() as client:
             return authorize(client, sc.project_id, authority=owner, require_write=True) == owner
 
-    return TextIntentReader(IntentReader(path), store, scope=scope, media=media, account=account,
-                            token=token, authorized=authorized)
+    reader = TextInputReader if submission else TextIntentReader
+    return reader(IntentReader(path), store, scope=scope, media=media, account=account,
+                  token=token, authorized=authorized)
 
 
 def image_reader():
@@ -113,3 +114,11 @@ def image_reader():
 
 def video_reader():
     return _reader("video")
+
+
+def image_input_reader():
+    return _reader("image", submission=True)
+
+
+def video_input_reader():
+    return _reader("video", submission=True)

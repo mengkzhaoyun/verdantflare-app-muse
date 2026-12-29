@@ -163,7 +163,7 @@ def serve_submission(owner, source, sink, *, load, observe):
 
     def reload_task():
         current()
-        row = load(media=media, account=account, task_id=task_id)
+        row = load(media=media, account=account, task_id=task_id, key=key, digest=digest)
         binding = row.binding()
         expected = dict(schema_version=1, domain_task_id=task_id, idempotency_key=key,
                         channel_account_id=account, model_id="muse-" + media + "-2",

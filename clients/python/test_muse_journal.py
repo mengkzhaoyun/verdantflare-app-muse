@@ -73,6 +73,26 @@ class ProjectJournalTest(unittest.TestCase):
     def prepare(self):
         return self.host.prepare(self.store, media="image", expected=self.expected, **self.scope_args)
 
+    def test_submission_requires_acknowledged_unaccepted_order(self):
+        row = self.prepare()
+        with self.assertRaises(ProjectMismatch):
+            self.host.require_submission(row)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE muse_project_intents SET attempted=1")
+            db.commit()
+            with self.assertRaises(ProjectMismatch):
+                self.host.require_submission(row)
+            db.execute("""INSERT INTO muse_project_receipts(org,media,task,account,call_id,state,reason)
+                          SELECT org,media,task,'account','local','queued','' FROM muse_project_intents""")
+            db.commit()
+            self.host.require_submission(row)
+            for state, job in (("queued", "assigned"), ("acceptance_unknown", "assigned"),
+                               ("running", None), ("failed", None), ("succeeded", None)):
+                db.execute("UPDATE muse_project_receipts SET state=?,job=?", (state, job))
+                db.commit()
+                with self.assertRaises(ProjectMismatch):
+                    self.host.require_submission(row)
+
     def test_registered_frame_requires_one_explicit_output(self):
         task = "imgtask-0123456789abcdef"
         item = dict(index=1, artifact_id=self.pin.artifact_id, sha256=self.pin.sha256,

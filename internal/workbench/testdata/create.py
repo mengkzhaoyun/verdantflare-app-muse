@@ -29,12 +29,16 @@ os.environ[domain + "_ARTIFACT_ROOT"] = work
 os.environ[domain + "_PROJECT_SERVICE_URL"] = cfg["project_url"]
 os.environ[domain + "_PROJECT_SERVICE_TOKEN"] = cfg["project_token"]
 os.environ[prefix + "JOURNAL"] = str(Path(work) / "journal.db")
-if mode == "lookup":
+if mode in ("lookup", "input"):
     import socket
     import uvicorn
 
-    os.environ[prefix + "LOOKUP_TOKEN"] = cfg["token"]
-    reader = image_reader() if media == "image" else video_reader()
+    if mode == "input":
+        os.environ[prefix + "INPUT_TOKEN"] = cfg["token"]
+        reader = muse_installation.image_input_reader() if media == "image" else muse_installation.video_input_reader()
+    else:
+        os.environ[prefix + "LOOKUP_TOKEN"] = cfg["token"]
+        reader = image_reader() if media == "image" else video_reader()
 
     async def listen():
         with socket.socket() as sock:
@@ -59,6 +63,14 @@ if media == "image":
     from src import server
 else:
     from app import server
+if mode == "cancel":
+    task = cfg["task"]
+    if media == "image":
+        server.tasks.update_status(task, "canceled")
+    else:
+        server.tasks.update(server.tasks.get(task), status="cancelled")
+    print("true")
+    sys.exit()
 assert cfg["origin"].startswith("http://127.0.0.1:")
 os.environ[prefix + "TOKEN"] = cfg["token"]
 os.environ["MUSE_ORIGIN"] = cfg["origin"]

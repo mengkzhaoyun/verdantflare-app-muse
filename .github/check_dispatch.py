@@ -13,6 +13,7 @@ from playwright.sync_api import Page
 from muse_composer import ComposerStopped, Trace
 from muse_desktop import Controller, HOME, Viewer
 from muse_dispatch import dispatch_task
+from muse_input import text_loader
 from muse_response import observe_submission
 from muse_original import measure_original, read_viewer
 

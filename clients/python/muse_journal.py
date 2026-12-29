@@ -34,6 +34,22 @@ class IntentReader:
     def _encode(loaded):
         return json.dumps(loaded.binding(), sort_keys=True, separators=(",", ":"), allow_nan=False)
 
+    def require_submission(self, loaded):
+        """Only an acknowledged domain order without an accepted website job."""
+        binding = loaded.binding()
+        intent = binding["intent"]
+        uri = Path(self.path).absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            row = db.execute("""SELECT 1 FROM muse_project_intents i
+                JOIN muse_project_receipts r USING(org,media,task)
+                WHERE i.org=? AND i.media=? AND i.task=? AND i.binding=? AND i.attempted=1
+                AND r.account=? AND r.state IN ('queued','acceptance_unknown')
+                AND COALESCE(r.job,'')=''""",
+                (loaded.scope.organization_id, loaded.media, intent["domain_task_id"],
+                 self._encode(loaded), intent["channel_account_id"])).fetchone()
+        if not row:
+            raise ProjectMismatch("submission_unavailable")
+
     def load(self, store, *, media, scope, account, task, for_submission=False):
         """Resume by authorized identity and task ID without trusting the live parameters."""
         identity = (scope.organization_id, media, Orders._id(task))

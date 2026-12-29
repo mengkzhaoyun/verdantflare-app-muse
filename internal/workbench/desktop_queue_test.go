@@ -98,6 +98,7 @@ func testManagedDesktopQueue(t *testing.T, recoverMissing bool) {
 			projectAllowed := true
 			var rejected bytes.Buffer
 			var process *exec.Cmd
+			var readerConfig []byte
 			declaration := channel.DesktopDeclaration{ID: "test." + string(media), Media: media, Model: model, Operation: string(media) + ".generate", State: "enabled"}
 			registration := channel.DesktopRegistration{Channel: "muse", LeaseValid: true, Capabilities: []channel.DesktopDeclaration{declaration}}
 			host := channel.DesktopHost{
@@ -132,6 +133,7 @@ func testManagedDesktopQueue(t *testing.T, recoverMissing bool) {
 					process = exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "../core/testdata/composer.py", string(r.Media), mode, work, r.DomainTask)
 					if recoverMissing {
 						process.Args = append(process.Args, "recover")
+						process.Env = append(os.Environ(), "TEST_INPUT_READER="+string(readerConfig))
 						dir, e := os.MkdirTemp("", "send-")
 						check(t, e)
 						t.Cleanup(func() { os.RemoveAll(dir) })
@@ -316,6 +318,30 @@ func testManagedDesktopQueue(t *testing.T, recoverMissing bool) {
 				}
 			}
 			task.Scope.User = sc.User
+			if recoverMissing {
+				projectToken, inputToken := key(), key()
+				var accesses atomic.Int32
+				project := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var body map[string]any
+					if r.Method != "POST" || r.URL.RequestURI() != "/internal/v1/project/open" || r.Header.Get("Authorization") != "Bearer "+projectToken || r.Header.Get("X-Organization-Id") != sc.Org || r.Header.Get("X-User-Id") != sc.User || json.NewDecoder(r.Body).Decode(&body) != nil || body["project_id"] != sc.Project || body["require_write"] != true {
+						w.WriteHeader(403)
+						return
+					}
+					accesses.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					io.WriteString(w, "{}")
+				}))
+				defer project.Close()
+				origin, stopReader := startDomainReader(t, ctx, media, work, account, inputToken, project.URL, projectToken, "input")
+				defer stopReader()
+				readerConfig, err = json.Marshal(map[string]string{"origin": origin, "token": inputToken})
+				check(t, err)
+				defer func() {
+					if accesses.Load() < 4 {
+						t.Error("input permission not rechecked")
+					}
+				}()
+			}
 			enabled, stopOnOpen = true, false
 			err = q.DispatchNext(ctx)
 			if os.Getenv("MUSE_BROWSER_TEST") == "1" {
@@ -397,7 +423,7 @@ func testManagedDesktopQueue(t *testing.T, recoverMissing bool) {
 							io.WriteString(w, "{}")
 						}))
 						defer project.Close()
-						origin, stopReader := startDomainReader(t, ctx, media, work, account, readToken, project.URL, projectToken)
+						origin, stopReader := startDomainReader(t, ctx, media, work, account, readToken, project.URL, projectToken, "lookup")
 						defer stopReader()
 						host.Lookup, e = channel.NewTextLookup(sc, account, map[core.Media]channel.TextReaderBinding{media: {Origin: origin, Token: readToken}})
 						check(t, e)

@@ -42,6 +42,7 @@ jobs:
         run: |
           python -B -m unittest discover -s clients/python -v
           python -B -m unittest discover -s clients/browser -p test_muse_desktop.py -v
+          python -B -m unittest discover -s clients/browser -p test_muse_input.py -v
       - name: Package Go module, Python client and private browser host
         env:
           NAME: ${{ steps.package.outputs.name }}
@@ -79,7 +80,7 @@ jobs:
           context="$RUNNER_TEMP/muse-image"
           mkdir -p "$context/rootfs/data"
           (cd "$RUNNER_TEMP/$NAME" && go build -mod=readonly -trimpath -buildvcs=false -o "$context/muse" ./cmd/muse)
-          cp "$RUNNER_TEMP/$NAME/clients/browser/"{requirements.txt,muse_desktop.py,muse_dispatch.py,muse_worker.py,muse_response.py,muse_composer.py,muse_original.py} "$context/"
+          cp "$RUNNER_TEMP/$NAME/clients/browser/"{requirements.txt,muse_desktop.py,muse_dispatch.py,muse_worker.py,muse_response.py,muse_composer.py,muse_original.py,muse_input.py} "$context/"
           cp "$RUNNER_TEMP/$NAME/clients/python/"{muse_image.py,muse_video.py} "$context/"
           cp .github/brand_desktop.py "$RUNNER_TEMP/$NAME/internal/workbench/index.html" "$context/"
           docker build --platform linux/amd64 --file .github/managed.Dockerfile \

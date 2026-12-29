@@ -22,7 +22,7 @@ class InstallationTest(unittest.TestCase):
                        project+"TOKEN": "p"*32, project+"URL": "https://project",
                        prefix+"TOKEN": "e"*32, prefix+"LOOKUP_TOKEN": "l"*32,
                        "MUSE_ORIGIN": "https://muse"}
-                for bad in ({prefix+"BUDGET_TOKEN": "l"*32}, {prefix+"TOKEN": "l"*32},
+                for bad in ({prefix+"INPUT_TOKEN": "l"*32}, {prefix+"BUDGET_TOKEN": "l"*32}, {prefix+"TOKEN": "l"*32},
                             {project+"TOKEN": "l"*32}, {project+"URL": ""},
                             {prefix+"LOOKUP_TOKEN": ""}, {prefix+"JOURNAL": "relative"}):
                     with patch.dict(os.environ, env | bad, clear=True), self.assertRaises(ValueError):

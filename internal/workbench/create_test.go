@@ -82,7 +82,7 @@ func TestManagedCreate(t *testing.T) {
 				return json.Unmarshal(data, out)
 			}
 			readToken := key()
-			origin, stopReader := startDomainReader(t, ctx, media, work, account, readToken, project.URL, projectToken)
+			origin, stopReader := startDomainReader(t, ctx, media, work, account, readToken, project.URL, projectToken, "lookup")
 			defer stopReader()
 			bindings := map[core.Media]channel.TextReaderBinding{media: {Origin: origin, Token: readToken}}
 			lookup, err := channel.NewTextLookup(sc, account, bindings)
@@ -139,6 +139,44 @@ func TestManagedCreate(t *testing.T) {
 			if task.Intent.Task != first || task.Intent.Key != "my-task" {
 				t.Fatal("wrong task")
 			}
+			inputToken := key()
+			inputURL, stopInput := startDomainReader(t, ctx, media, work, account, inputToken, project.URL, projectToken, "input")
+			defer stopInput()
+			input := func(credential, digest string, want int) {
+				t.Helper()
+				fields := []string{"input-v1", sc.Org, sc.User, sc.Project, string(media), account, first, task.Intent.Key, digest}
+				payload, _ := json.Marshal(fields)
+				req, e := http.NewRequestWithContext(ctx, "POST", inputURL+"/internal/muse/text-input", bytes.NewReader(payload))
+				check(t, e)
+				req.Header.Set("Authorization", "Bearer "+credential)
+				req.Header.Set("Content-Type", "application/json")
+				res, e := http.DefaultClient.Do(req)
+				check(t, e)
+				defer res.Body.Close()
+				data, e := io.ReadAll(res.Body)
+				check(t, e)
+				if res.StatusCode != want || res.Header.Get("Cache-Control") != "no-store" || (want == 403 && len(data) != 0) {
+					t.Fatalf("input response status=%d size=%d expected=%d", res.StatusCode, len(data), want)
+				}
+				if want == 200 && (!bytes.Contains(data, []byte("private lake")) || bytes.Contains(data, []byte("channel_authority"))) {
+					t.Fatal("wrong input response")
+				}
+			}
+			input(token, task.Intent.Digest, 403)
+			input(readToken, task.Intent.Digest, 403)
+			input(inputToken, fmt.Sprintf("%064d", 0), 403)
+			denyAt.Store(projectCalls.Load() + 2)
+			input(inputToken, task.Intent.Digest, 403)
+			input(inputToken, task.Intent.Digest, 200)
+			var cancelled bool
+			check(t, run(ctx, "cancel", map[string]string{"account": account, "task": first}, &cancelled))
+			if !cancelled {
+				t.Fatal("cancel failed")
+			}
+			input(inputToken, task.Intent.Digest, 403)
+			if _, err = lookup(ctx, p, first); err != nil {
+				t.Fatal("cancellation hid history")
+			}
 			p.Scope.User = "other"
 			if _, err = lookup(ctx, p, first); err == nil {
 				t.Fatal("other owner read task")
@@ -152,9 +190,9 @@ func TestManagedCreate(t *testing.T) {
 	}
 }
 
-func startDomainReader(t *testing.T, ctx context.Context, media core.Media, work, account, readToken, projectURL, projectToken string) (string, func()) {
+func startDomainReader(t *testing.T, ctx context.Context, media core.Media, work, account, readToken, projectURL, projectToken, mode string) (string, func()) {
 	t.Helper()
-	reader := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "testdata/create.py", string(media), work, "lookup")
+	reader := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "testdata/create.py", string(media), work, mode)
 	reader.Stderr = os.Stderr
 	in, err := reader.StdinPipe()
 	check(t, err)

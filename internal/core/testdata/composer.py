@@ -85,9 +85,10 @@ def run(pw, root, media):
                 owner.verification_id = "abcdefff-0000-4000-8000-000000000003"
                 owner.revision = "abcdefff-0000-4000-8000-000000000002"
 
-                def load(*, media, account, task_id):
-                    return journal.load(store, media=media, scope=scope_obj, account=account,
-                                        task=task_id, for_submission=True)
+                from muse_input import text_loader
+                cfg = json.loads(os.environ.pop("TEST_INPUT_READER"))
+                load = text_loader(organization="org", user="owner", project="project",
+                                   account=account, media=media, **cfg)
 
                 serve_submission(owner, sys.stdin.buffer, sys.stdout.buffer, load=load, observe=observe)
             else:
