@@ -47,20 +47,32 @@ func (s *Store) collectBoundOriginal(ctx context.Context, r Request, path string
 			return nil, err
 		}
 		stream := originalTransfer{in: bufio.NewReaderSize(conn, 4096)}
-		seen, extra, err := stream.header(ctx, "verify-v1", job.Media)
-		if err != nil {
-			return nil, err
-		}
-		if len(extra) != 0 || stream.in.Buffered() != 0 {
-			return nil, ErrInvalid
-		}
-		if err = verifier.verify(ctx, job, seen); err != nil {
-			return nil, err
-		}
-		if n, err := conn.Write([]byte{1}); err != nil {
-			return nil, err
-		} else if n != 1 {
-			return nil, io.ErrShortWrite
+		// The locator has no live account proof. Check the persisted trace
+		// before browser startup, then require the observed owner as well.
+		for _, phase := range []string{"locate-v1", "verify-v1"} {
+			seen, extra, err := stream.header(ctx, phase, job.Media)
+			if err != nil {
+				return nil, err
+			}
+			if len(extra) != 0 || stream.in.Buffered() != 0 {
+				return nil, ErrInvalid
+			}
+			if phase == "locate-v1" {
+				if seen.Proof != "" {
+					return nil, ErrInvalid
+				}
+				err = verifier.verifyTrace(ctx, job, seen.Trace)
+			} else {
+				err = verifier.verify(ctx, job, seen)
+			}
+			if err != nil {
+				return nil, err
+			}
+			if n, err := conn.Write([]byte{1}); err != nil {
+				return nil, err
+			} else if n != 1 {
+				return nil, io.ErrShortWrite
+			}
 		}
 		ok = true
 		return conn, nil

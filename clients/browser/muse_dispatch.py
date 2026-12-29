@@ -272,26 +272,40 @@ def serve_original(owner, source, sink):
         data = stream.read(2049)
     if len(data) > 2048:
         raise ComposerStopped("invalid_original")
-    thread, msg, execution, saved, _, tag = json.loads(data)
+    record = json.loads(data)
+    if (not isinstance(record, list) or len(record) != 6
+            or not all(isinstance(item, str) for item in record)
+            or not all(re.fullmatch("[0-9a-f]{64}", item) for item in record[4:])):
+        raise ComposerStopped("invalid_original")
+    thread, msg, execution, saved, _, tag = record
     trace = Trace(thread, msg, execution, saved)
     if not trace.matches(media) or job != saved:
         raise ComposerStopped("original_receipt_mismatch")
     fields = [thread, msg, execution, saved]
     accepted = None
 
-    def check(proof):
-        nonlocal accepted
-        if accepted is None:
-            event = ["verify-v1", media, proof, *fields]
-            sink.write(json.dumps(event, separators=(",", ":")).encode("ascii") + b"\n")
-            sink.flush()
-            if source.read(1) != b"\x01":
-                return False
-            accepted = proof
-        if proof != accepted or path.is_symlink() or not path.is_file():
+    def unchanged():
+        if path.is_symlink() or not path.is_file():
             return False
         with path.open("rb") as stream:
             return stream.read(2049) == data
+
+    def approve(phase, proof):
+        event = [phase, media, proof, *fields]
+        sink.write(json.dumps(event, separators=(",", ":")).encode("ascii") + b"\n")
+        sink.flush()
+        return source.read(1) == b"\x01"
+
+    if not approve("locate-v1", "") or not unchanged():
+        raise ComposerStopped("original_receipt_mismatch")
+
+    def check(proof):
+        nonlocal accepted
+        if accepted is None:
+            if not approve("verify-v1", proof):
+                return False
+            accepted = proof
+        return proof == accepted and unchanged()
 
     def message(page):
         return page.evaluate("""([id,execution])=>{

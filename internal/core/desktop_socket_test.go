@@ -56,25 +56,44 @@ func TestDesktopOriginalSocket(t *testing.T) {
 				}
 				done <- err
 			}
-			go serve(func(conn net.Conn) error {
-				line, err := bufio.NewReader(conn).ReadBytes('\n')
-				if err != nil {
-					return err
-				}
-				if bytes.Contains(line, []byte(proof)) || bytes.Contains(line, []byte(r.Account)) || bytes.Contains(line, []byte("test prompt")) {
-					return errors.New("private data")
-				}
-				if err = json.NewEncoder(conn).Encode([]string{"verify-v1", string(media), proof, trace.Thread, trace.Execution, trace.Message, trace.Job}); err != nil {
-					return err
-				}
-				var ack [1]byte
-				if n, err := conn.Read(ack[:]); n != 0 || err == nil {
-					return errors.New("wrong trace approved")
-				}
-				return nil
-			})
-			expect(t, db.collectBoundOriginal(ctx, r, path), ErrConflict)
-			must(t, <-done)
+			for _, badPhase := range []string{"locate-v1", "verify-v1"} {
+				go serve(func(conn net.Conn) error {
+					line, err := bufio.NewReader(conn).ReadBytes('\n')
+					if err != nil {
+						return err
+					}
+					if bytes.Contains(line, []byte(proof)) || bytes.Contains(line, []byte(r.Account)) || bytes.Contains(line, []byte("test prompt")) {
+						return errors.New("private data")
+					}
+					for _, phase := range []string{"locate-v1", "verify-v1"} {
+						token := ""
+						if phase == "verify-v1" {
+							token = proof
+						}
+						event := []string{phase, string(media), token, trace.Thread, trace.Message, trace.Execution, trace.Job}
+						if phase == badPhase {
+							event[4], event[5] = event[5], event[4]
+						}
+						if err = json.NewEncoder(conn).Encode(event); err != nil {
+							return err
+						}
+						var ack [1]byte
+						n, err := conn.Read(ack[:])
+						if phase == badPhase {
+							if n != 0 || err == nil {
+								return errors.New("wrong trace approved")
+							}
+							return nil
+						}
+						if n != 1 || ack[0] != 1 || err != nil {
+							return errors.New("valid locator rejected")
+						}
+					}
+					return errors.New("missing rejection")
+				})
+				expect(t, db.collectBoundOriginal(ctx, r, path), ErrConflict)
+				must(t, <-done)
+			}
 			if os.Getenv("MUSE_BROWSER_TEST") != "1" || os.Getenv("MUSE_LOCAL_FIXTURES") == "" {
 				return
 			}

@@ -1,3 +1,5 @@
+import io
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -22,6 +24,31 @@ def source(media="image", purpose="generate", **options):
 
 
 class StoredDispatchTests(unittest.TestCase):
+    def test_original_requires_ledger_before_browser(self):
+        from muse_dispatch import serve_original
+        task = source()
+        binding = task.binding()
+        scope = _scope_id(binding["scope"])
+        trace = Trace("thread", "00000000-0000-4000-8000-000000000001",
+                      "00000000-0000-4000-8000-000000000002", "call_"+"2"*32)
+        line = json.dumps(["collect-v1", scope, "image", "key", trace.job]).encode() + b"\n"
+        with TemporaryDirectory() as root, patch("muse_worker.collect_original") as collect:
+            owner = SimpleNamespace(scope=scope, root=Path(root))
+            folder = owner.root / scope
+            folder.mkdir()
+            _save_receipt(owner, "image", binding, render_message(task), "a"*64, trace)
+            for ack in (b"", b"\x00"):
+                sink = io.BytesIO()
+                with self.assertRaisesRegex(ComposerStopped, "original_receipt_mismatch"):
+                    serve_original(owner, io.BytesIO(line + ack), sink)
+                self.assertEqual(json.loads(sink.getvalue()), ["locate-v1", "image", "", trace.thread,
+                                                               trace.message, trace.execution, trace.job])
+            path, = folder.iterdir()
+            path.write_text(json.dumps(json.loads(path.read_bytes())[:-1]))
+            with self.assertRaisesRegex(ComposerStopped, "invalid_original"):
+                serve_original(owner, io.BytesIO(line + b"\x01"), io.BytesIO())
+            collect.assert_not_called()
+
     def test_private_receipt_restart(self):
         task = source()
         message = render_message(task)

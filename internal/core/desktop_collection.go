@@ -30,7 +30,12 @@ func (d desktopCollection) verify(ctx context.Context, job WebsiteJob, seen Desk
 	if err := d.store.VerifyDesktopOwner(ctx, b.Scope, b.Account, seen.Proof); err != nil {
 		return err
 	}
-	if !seen.Trace.valid(b.Media) || seen.Trace.Job != job.Job {
+	return d.verifyTrace(ctx, job, seen.Trace)
+}
+
+func (d desktopCollection) verifyTrace(ctx context.Context, job WebsiteJob, trace WebsiteTrace) error {
+	b := d.binding
+	if !trace.valid(b.Media) || trace.Job != job.Job {
 		return ErrConflict
 	}
 	return d.store.change(ctx, b, func(tx *sql.Tx, c Call) error {
@@ -40,7 +45,7 @@ func (d desktopCollection) verify(ctx context.Context, job WebsiteJob, seen Desk
 		if c.Accepted == nil || !*c.Accepted || c.Job != job.Job {
 			return ErrState
 		}
-		return matchReceipt(ctx, tx, c, c.Job, &seen.Trace)
+		return matchReceipt(ctx, tx, c, c.Job, &trace)
 	})
 }
 
