@@ -51,6 +51,56 @@ _SEND = re.compile(r"^(发送|發送|Send)(消息|訊息| message)?$", re.I)
 _PAYMENT = re.compile(r"积分|点数|支付|付款|升级|订阅|credits?|upgrade|payment|subscribe", re.I)
 
 
+def verify_previews(box, items):
+    """Accept only decoded local originals. Never request a remote thumbnail."""
+    if not items:
+        return False
+    expected = [[item.mime, len(item.content), item.digest] for item in items]
+    try:
+        expect(box.locator("img:visible")).to_have_count(len(items), timeout=4500)
+        expect(box.locator("[role=progressbar]:visible, progress:visible")).to_have_count(0, timeout=4500)
+        return box.evaluate("""async (root, expected) => {
+          const check = async () => {
+            const inputs = root.querySelectorAll('input[type=file]');
+            if (inputs.length !== 1) return false;
+            const input = inputs[0], files = [...input.files];
+            const images = [...root.querySelectorAll('img')];
+            const sources = images.map(img => img.currentSrc || img.src);
+            const stable = () => root.isConnected && !root.closest('[aria-busy=true]') &&
+              !root.querySelector('video, canvas, progress, [role=progressbar], [aria-busy=true]') &&
+              root.querySelectorAll('input[type=file]').length === 1 &&
+              root.contains(input) && input.files.length === expected.length &&
+              root.querySelectorAll('img').length === expected.length &&
+              expected.every((_, i) => input.files[i] === files[i] &&
+                root.querySelectorAll('img')[i] === images[i] &&
+                (images[i].currentSrc || images[i].src) === sources[i] &&
+                images[i].checkVisibility({opacityProperty:true,visibilityProperty:true}) &&
+                images[i].getBoundingClientRect().width && images[i].getBoundingClientRect().height);
+            if (!stable()) return false;
+            for (const [i, [mime,size,digest]] of expected.entries()) {
+              const url = sources[i];
+              if (!url.startsWith('blob:https://muse.ai/') || new URL(url).origin !== location.origin)
+                return false;
+              await images[i].decode();
+              if (!images[i].naturalWidth || !images[i].naturalHeight) return false;
+              const response = await fetch(url, {credentials:'omit',redirect:'error'});
+              if (!response.ok || Number(response.headers.get('Content-Length')) !== size) return false;
+              for (const file of [files[i], await response.blob()]) {
+                if (file.size !== size || file.type !== mime) return false;
+                const hash = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+                if (Array.from(new Uint8Array(hash), b=>b.toString(16).padStart(2,'0')).join('') !== digest)
+                  return false;
+              }
+            }
+            return stable();
+          };
+          return Promise.race([check().catch(() => false),
+            new Promise(resolve => setTimeout(() => resolve(false), 5000))]);
+        }""", expected, timeout=6000) is True
+    except (BrowserError, AssertionError):
+        return False
+
+
 class Composer:
     """One instance per claimed call. Only a trusted local sender may construct it."""
 

@@ -6,7 +6,17 @@ from pathlib import Path
 import unittest
 
 from playwright.sync_api import sync_playwright
-from muse_composer import AcceptanceUnknown, Attachment, Composer, ComposerStopped, Trace
+from muse_composer import AcceptanceUnknown, Attachment, Composer, ComposerStopped, Trace, verify_previews
+
+PREVIEWS = """<script>
+document.querySelector('input').onchange = e => {
+  for (const file of e.target.files) {
+    const img = new Image();
+    img.src = URL.createObjectURL(file);
+    e.target.parentNode.append(img);
+  }
+};
+</script>"""
 
 HTML = """<!doctype html><meta charset=utf-8>
 <div role="button">
@@ -58,6 +68,51 @@ class BrowserSenderTests(unittest.TestCase):
 
     def sender(self, observe=None, media="image"):
         return Composer(self.page, media=media, pin=self.pin, check=lambda: self.allowed, claim=self.claim, observe=observe or self.observe)
+
+    def preview_items(self):
+        self.page.add_script_tag(content=PREVIEWS.split("<script>")[1].split("</script>")[0])
+        rows = self.page.evaluate("""async () => {
+          const canvas = document.createElement('canvas');
+          canvas.width = canvas.height = 8;
+          const ctx = canvas.getContext('2d'), result = [];
+          for (const color of ['red','blue']) {
+            ctx.fillStyle = color;
+            ctx.fillRect(0,0,8,8);
+            const blob = await new Promise(resolve => canvas.toBlob(resolve));
+            result.push([...new Uint8Array(await blob.arrayBuffer())]);
+          }
+          return result;
+        }""")
+        return [Attachment(bytes(row), "image/png", sha256(bytes(row)).hexdigest()) for row in rows]
+
+    def test_preview_order_and_busy_state(self):
+        items = self.preview_items()
+        box = self.page.locator("div[role=button]")
+        self.page.locator("input").set_input_files([
+            {"name": f"{i}.png", "mimeType": item.mime, "buffer": item.content}
+            for i, item in enumerate(items)])
+        self.assertTrue(verify_previews(box, items))
+        box.evaluate("n => n.setAttribute('aria-busy','true')")
+        self.assertFalse(verify_previews(box, items))
+        box.evaluate("n => { n.removeAttribute('aria-busy'); n.append(n.querySelector('img')); }")
+        self.assertFalse(verify_previews(box, items))
+        box.evaluate("n => n.append(n.querySelector('img'))")
+        self.assertTrue(verify_previews(box, items))
+        box.evaluate("n => { n.querySelector('input').value = ''; }")
+        self.assertFalse(verify_previews(box, items))
+
+    def test_replaced_preview_before_click(self):
+        items = self.preview_items()
+
+        @contextmanager
+        def replace():
+            self.page.evaluate("() => { const [a,b] = document.images; a.src = b.src; }")
+            yield lambda: self.receipt
+
+        with self.assertRaisesRegex(ComposerStopped, "attachment_mismatch"):
+            self.sender(observe=replace).send_once("test", items, verify_files=verify_previews)
+        self.assertEqual(self.page.evaluate("submissions"), 0)
+        self.assertEqual(self.pinned, [])
 
     def test_single_image_message(self):
         sender = self.sender()

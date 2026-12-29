@@ -3,7 +3,7 @@ from hashlib import sha256
 import json
 import re
 
-from muse_composer import AcceptanceUnknown, ComposerStopped
+from muse_composer import AcceptanceUnknown, ComposerStopped, verify_previews
 from muse_worker import managed_session
 
 
@@ -97,8 +97,12 @@ def dispatch_task(owner, task, *, reload_task, render, observe, stream,
     expected.extend(item.sha256 for item in task.references)
     if ([item.digest for item in files] != expected or
             any(sha256(item.content).hexdigest() != item.digest for item in files)
-            or (files and not callable(verify_files))):
+            or (verify_files is not None and not callable(verify_files))):
         raise ComposerStopped("attachment_mismatch")
+
+    def verify(box, items):
+        return ((verify_files is None or verify_files(box, items) is True)
+                and verify_previews(box, items))
 
     message = render(task)
     if not isinstance(message, str) or not message.strip() or "\x00" in message:
@@ -132,7 +136,7 @@ def dispatch_task(owner, task, *, reload_task, render, observe, stream,
                  intent["channel_account_id"], task.media, intent["model_id"], intent["operation"], digest, *expected]
         if stream.exchange(ready) is not True:
             raise ComposerStopped("not_claimed")
-        receipt = sender.send_once(message, files, verify_files=verify_files)
+        receipt = sender.send_once(message, files, verify_files=verify)
         try:
             stream.send([proof, "done", receipt.job])
         except Exception:

@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "clients/browser"))
-from test_muse_composer import HTML
+from test_muse_composer import HTML, PREVIEWS
 import os
 from muse_composer import Attachment, Trace
 from muse_desktop import Controller, Viewer
@@ -42,7 +42,7 @@ def run(pw, root, media):
     def offline(route):
         req = route.request
         if req.url == home and req.method == "GET":
-            return route.fulfill(content_type="text/html", body=HTML +
+            return route.fulfill(content_type="text/html", body=HTML + PREVIEWS +
                                  '<div aria-label="Account">Account<br>sample@example.invalid</div>')
         if req.url == endpoint and req.method == "POST" and req.post_data_json == payload:
             requests.append(req)
@@ -112,12 +112,6 @@ def run(pw, root, media):
         prefix = "请以第一张附件图片为首帧生成一段视频。时长 5 秒。"
     payload["message"] = prefix + "\ntest prompt"
 
-    def verify(box, expected_files):
-        hashes = box.locator("input").evaluate("""async n => Promise.all([...n.files].map(async f =>
-          Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",await f.arrayBuffer())),
-            b=>b.toString(16).padStart(2,"0")).join("")))""")
-        return hashes == [item.digest for item in expected_files]
-
     expected = Orders._intent(task="task-composer", key="composer", account=account,
                               model=model, operation="generate", parameters=params)
     authority = dict(organization_id="org", user_id="owner")
@@ -135,7 +129,7 @@ def run(pw, root, media):
 
     with patch.object(Viewer, "launch", launch):
         dispatch_task(owner, task, reload_task=lambda: task, observe=observe, stream=TestStream(sys.stdin, sys.stdout),
-                      attachments=attachments, verify_files=verify,
+                      attachments=attachments,
                       render=render_message)
     assert len(requests) == 1 and owner.worker_cancel is None
 
