@@ -40,6 +40,7 @@ def run(pw, root, media):
     trace = Trace("thread", "00000000-0000-4000-8000-000000000001",
                   "00000000-0000-4000-8000-000000000002", job, "call_"+"2"*32 if media == "video" else None)
     requests = []
+    browser_pages = []
 
     def offline(route):
         req = route.request
@@ -60,6 +61,7 @@ def run(pw, root, media):
         viewer.home.goto(home)
 
     def observe(page, **order):
+        browser_pages.append(page)
         expected = payload
         if recovering or first_frame or project_images:
             expected = dict(media=order["media"], message=order["message"])
@@ -190,6 +192,13 @@ def run(pw, root, media):
     task = validate_record(record, media, task_scope, account, expected)
 
     class TestStream(DesktopStream):
+        def exchange(self, event):
+            ok = super().exchange(event)
+            if (sys.argv[2] == "review-navigation" and event[1] == "check" and requests
+                    and browser_pages[-1].url == home):
+                browser_pages[-1].evaluate("history.pushState({}, '', '/thread/current')")
+            return ok
+
         def send(self, event):
             if event[1] == "done" and sys.argv[2] == "disconnect":
                 return
@@ -216,7 +225,7 @@ def run(pw, root, media):
                     submit(owner, sys.stdin.buffer, sys.stdout.buffer)
             else:
                 serve_submission(owner, sys.stdin.buffer, sys.stdout.buffer, load=load, observe=observe)
-        elif sys.argv[2] == "review-interrupted":
+        elif sys.argv[2] in ("review-interrupted", "review-navigation"):
             from muse_response import SubmissionReview
             from muse_composer import AcceptanceUnknown
             review = SubmissionReview(observe)
@@ -231,7 +240,10 @@ def run(pw, root, media):
                     pass
                 else:
                     raise AssertionError("accepted before review")
-                confirm.assert_called_once()
+                if sys.argv[2] == "review-navigation":
+                    confirm.assert_not_called()
+                else:
+                    confirm.assert_called_once()
             assert stored_trace(owner, task, render_message(task), proof, expected_job=job) == trace
             (root / "message.txt").write_text(requests[0].post_data_json["message"], encoding="utf8")
         else:
@@ -243,6 +255,6 @@ def run(pw, root, media):
 if __name__ == "__main__":
     with TemporaryDirectory() as folder, sync_playwright() as pw:
         root = Path(sys.argv[3]) / "desktop" if len(sys.argv) == 6 and sys.argv[5] == "recover" else Path(folder)
-        if sys.argv[2] == "review-interrupted":
+        if sys.argv[2] in ("review-interrupted", "review-navigation"):
             root = Path(sys.argv[3])
         run(pw, root, sys.argv[1])

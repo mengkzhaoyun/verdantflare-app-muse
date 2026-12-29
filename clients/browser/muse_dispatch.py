@@ -422,17 +422,26 @@ def dispatch_task(owner, task, *, reload_task, render, observe, stream,
             _publish_once(path, _pending_bytes(task.media, binding, message, proof, message_id))
         review.remember = remember
 
-    def pin(trace):
+    staged = None
+
+    def stage(trace):
+        nonlocal staged
         # A slow page may outlive this connection. Persist the independent
         # response on both sides, without declaring the order accepted.
         fields = (trace.thread, trace.message, trace.execution, trace.job)
         _save_receipt(owner, task.media, binding, message, proof, trace)
-        if review is not None:
-            if stream.exchange([proof, "stage", *fields]) is not True:
+        if review is not None and stream.exchange([proof, "stage", *fields]) is not True:
+            return False
+        staged = trace
+        return True
+
+    def pin(trace):
+        if review is None:
+            if not stage(trace):
                 return False
-            if not review.confirm(sender.page, task.media, trace, message, sender.check):
-                return False
-        return stream.exchange([proof, "pin", *fields])
+        elif staged != trace or not review.confirm(sender.page, task.media, trace, message, sender.check):
+            return False
+        return stream.exchange([proof, "pin", trace.thread, trace.message, trace.execution, trace.job])
 
     with managed_session(owner, scope_id, media=task.media, claim=claim, pin=pin,
                          observe=observe, check_account=check) as sender:
@@ -444,7 +453,7 @@ def dispatch_task(owner, task, *, reload_task, render, observe, stream,
             files = (stream.first_frame(proof, task.frame.sha256),)
         elif project_images:
             files = tuple(stream.project_image(proof, i, pin) for i, pin in enumerate(project_images))
-        receipt = sender.send_once(message, files, verify_files=verify)
+        receipt = sender.send_once(message, files, verify_files=verify, stage=stage if review is not None else None)
         try:
             stream.send([proof, "done", receipt.job])
         except Exception:

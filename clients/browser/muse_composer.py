@@ -119,17 +119,24 @@ class Composer:
         self.observe = observe
         self.used = False
 
-    def _guard(self, url):
+    def _guard(self, url, *, staging_document=None):
         page = self.page
         if page.is_closed() or page.url != url or not url.startswith("https://muse.ai/"):
             raise ComposerStopped("page_changed")
         if self.check() is not True:
             raise ComposerStopped("owner_or_grant_changed")
+        if staging_document is not None:
+            # A same-document route change can preserve evidence only. The
+            # original URL remains mandatory for the final acceptance guard.
+            if (not page.url.startswith("https://muse.ai/")
+                    or staging_document.evaluate("doc => doc === document") is not True):
+                raise ComposerStopped("page_changed")
+            url = page.url
         if page.url != url or page.locator(
                 '[role=dialog]:visible, [role=alertdialog]:visible, dialog[open]:visible').count():
             raise ComposerStopped("manual_action_required")
         alerts = page.locator('[role=alert]:visible, [role=status]:visible')
-        if alerts.filter(has_text=_PAYMENT).count():
+        if alerts.filter(has_text=_PAYMENT).count() or page.url != url:
             raise ComposerStopped("manual_action_required")
 
     @staticmethod
@@ -151,12 +158,14 @@ class Composer:
             raise ComposerStopped("manual_action_required")
         return field, box, upload
 
-    def send_once(self, text, attachments=(), *, verify_files=None):
+    def send_once(self, text, attachments=(), *, verify_files=None, stage=None):
         if self.used:
             raise ComposerStopped("already_attempted")
         self.used = True
         if not isinstance(text, str) or not text.strip() or "\x00" in text:
             raise ComposerStopped("invalid_message")
+        if stage is not None and not callable(stage):
+            raise ComposerStopped("invalid_sender")
         attachments = tuple(attachments)
         files = []
         for index, item in enumerate(attachments):
@@ -170,6 +179,7 @@ class Composer:
             raise ComposerStopped("attachment_verification_required")
         page, url = self.page, self.page.url
         attempted = False
+        document = None
         try:
             field, box, upload = self.inspect()
             if self.claim(self.media, text, attachments) is not True:
@@ -206,6 +216,8 @@ class Composer:
                             send.count() != 1 or not send.evaluate("(n,b) => n === b && !n.disabled", button)
                             or box.get_by_text(_PAYMENT).filter(visible=True).count()):
                         raise ComposerStopped("composer_changed")
+                if stage is not None:
+                    document = page.evaluate_handle("document")
                 arm = getattr(receipt, "arm", None)
                 if arm is not None and arm() is not True:
                     raise ComposerStopped("ambiguous_request")
@@ -214,11 +226,16 @@ class Composer:
             # A fresh conversation may replace the home URL after the click.
             # Only a correlated receipt on the same Muse origin can confirm it.
             after = page.url
-            self._guard(after)
+            self._guard(after, staging_document=document)
             evidence = receipt()
+            if not attempted or not isinstance(evidence, Trace) or not evidence.matches(self.media):
+                raise AcceptanceUnknown("submission_unknown")
+            if stage is not None and stage(evidence) is not True:
+                raise AcceptanceUnknown("submission_unknown")
             self._guard(after)
-            if (not attempted or not isinstance(evidence, Trace) or not evidence.matches(self.media)
-                    or self.pin(evidence) is not True):
+            if document is not None and document.evaluate("doc => doc === document") is not True:
+                raise AcceptanceUnknown("submission_unknown")
+            if self.pin(evidence) is not True:
                 raise AcceptanceUnknown("submission_unknown")
             return evidence
         except Exception as exc:
@@ -229,3 +246,9 @@ class Composer:
             if isinstance(exc, (BrowserError, AssertionError)):
                 raise ComposerStopped("composer_unavailable") from None
             raise ComposerStopped("handoff_failed") from None
+        finally:
+            if document is not None:
+                try:
+                    document.dispose()
+                except BrowserError:
+                    pass

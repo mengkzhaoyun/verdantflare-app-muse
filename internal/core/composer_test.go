@@ -31,7 +31,7 @@ func TestComposerLedger(t *testing.T) {
 		t.Skip("requires Playwright")
 	}
 	for _, media := range []Media{Image, Video} {
-		modes := []string{"normal", "disconnect", "review-interrupted"}
+		modes := []string{"normal", "disconnect", "review-interrupted", "review-navigation"}
 		if media == Video && os.Getenv("MUSE_LOCAL_FIXTURES") != "" {
 			modes = append(modes, "first-frame")
 		}
@@ -113,7 +113,8 @@ func TestComposerLedger(t *testing.T) {
 				defer cancel()
 				cmd := exec.CommandContext(run, "python", "-B", "-X", "utf8", "testdata/composer.py", string(media), mode)
 				profile := t.TempDir()
-				if mode == "review-interrupted" {
+				interrupted := mode == "review-interrupted" || mode == "review-navigation"
+				if interrupted {
 					cmd.Args = append(cmd.Args, profile)
 				}
 				if r.Import != nil {
@@ -164,7 +165,7 @@ func TestComposerLedger(t *testing.T) {
 				} else {
 					err = s.DispatchDesktop(run, r, nil, nil, pipe)
 				}
-				if mode != "disconnect" && mode != "review-interrupted" {
+				if mode != "disconnect" && !interrupted {
 					must(t, err)
 				} else {
 					expect(t, err, io.ErrUnexpectedEOF)
@@ -179,7 +180,7 @@ func TestComposerLedger(t *testing.T) {
 				if media == Video {
 					trace.Job = "00000000-0000-4000-8000-000000000003"
 				}
-				if mode == "disconnect" || mode == "review-interrupted" {
+				if mode == "disconnect" || interrupted {
 					if c.State != Unknown || c.Job != "" || c.Accepted != nil {
 						t.Fatal("lost claim")
 					}
@@ -187,7 +188,7 @@ func TestComposerLedger(t *testing.T) {
 					wrong := trace
 					wrong.Thread = "other"
 					expect(t, s.ReconcileReceipt(ctx, b, wrong), ErrConflict)
-					if mode == "review-interrupted" && os.Getenv("MUSE_LOCAL_FIXTURES") != "" {
+					if interrupted && os.Getenv("MUSE_LOCAL_FIXTURES") != "" {
 						recoverInterruptedReview(t, s, r, c, trace, profile)
 						return
 					}

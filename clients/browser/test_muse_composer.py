@@ -422,3 +422,29 @@ class BrowserSenderTests(unittest.TestCase):
             history.pushState({}, '', '/thread/current'))""")
         self.assertEqual(self.sender().send_once("test"), self.receipt)
         self.assertEqual(self.pinned, [self.receipt])
+
+    def test_staging_cannot_cross_account_payment_or_document_change(self):
+        for action in ("revoke", "payment", "reload"):
+            with self.subTest(action=action):
+                self.page.goto("https://muse.ai/")
+                self.claims = 0
+                staged = []
+                sender = self.sender()
+
+                def current():
+                    if not self.page.evaluate("submissions"):
+                        return True
+                    if action == "reload":
+                        self.page.reload()
+                    elif action == "payment":
+                        self.page.evaluate("""document.body.insertAdjacentHTML(
+                            'beforeend','<div role=alert>支付积分</div>')""")
+                    return action != "revoke"
+
+                sender.check = current
+                with self.assertRaises(AcceptanceUnknown):
+                    sender.send_once("test", stage=lambda value: staged.append(value) or True)
+                self.assertFalse(staged)
+                self.assertFalse(self.pinned)
+                with self.assertRaisesRegex(ComposerStopped, "already_attempted"):
+                    sender.send_once("test")
