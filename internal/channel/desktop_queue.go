@@ -169,6 +169,14 @@ func (q *DesktopQueue) DispatchNext(ctx context.Context) error {
 // Collect is an explicit, read-only browser operation, independent of new
 // admission. It shares the desktop lock with dispatch and never opens a sender.
 func (q *DesktopQueue) Collect(ctx context.Context, media core.Media, taskID, key string, reader core.DesktopReader) error {
+	return q.collect(ctx, media, taskID, key, func(r core.Request) error { return q.store.CollectDesktop(ctx, r, reader) })
+}
+
+func (q *DesktopQueue) CollectStream(ctx context.Context, media core.Media, taskID, key string, open core.OpenOriginal) error {
+	return q.collect(ctx, media, taskID, key, func(r core.Request) error { return q.store.CollectDesktopStream(ctx, r, open) })
+}
+
+func (q *DesktopQueue) collect(ctx context.Context, media core.Media, taskID, key string, run func(core.Request) error) error {
 	if !q.busy.TryLock() {
 		return core.ErrBusy
 	}
@@ -196,5 +204,5 @@ func (q *DesktopQueue) Collect(ctx context.Context, media core.Media, taskID, ke
 	if task.Intent.Version != 1 || r.Key != key || r.DomainTask != taskID || r.Account != c.Account {
 		return core.ErrConflict
 	}
-	return q.store.CollectDesktop(ctx, r, reader)
+	return run(r)
 }

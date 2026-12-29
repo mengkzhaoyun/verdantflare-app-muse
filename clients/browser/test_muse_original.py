@@ -8,7 +8,7 @@ import unittest
 from playwright.sync_api import sync_playwright
 from muse_composer import ComposerStopped, Trace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
-from muse_original import measure_original, read_viewer
+from muse_original import measure_original, read_viewer, transfer_original
 
 
 class ViewerTests(unittest.TestCase):
@@ -60,7 +60,10 @@ class ViewerTests(unittest.TestCase):
             self.assertEqual([a["codec"] for a in result.measurements["audio_tracks"]], ["aac"])
         else:
             self.assertEqual(result.measurements["aspect_ratio"], "16:9")
-        return result.content
+        proof = "2183e51b628725b7f9e177be0575704c03cf625a6a8002ade381f7bb1bb2bb66"
+        target = self.page.locator("div img,div video").element_handle()
+        transfer_original(result, observe=lambda: (proof, identify(target)),
+                          source=sys.stdin.buffer, sink=sys.stdout.buffer)
 
     @unittest.skipUnless(os.environ.get("MUSE_LOCAL_FIXTURES"), "private archives")
     def test_decode_originals(self):
@@ -104,7 +107,7 @@ if __name__ == "__main__":
         test = ViewerTests()
         try:
             test.setUp()
-            sys.stdout.buffer.write(test.extract(sys.argv[1]))
+            test.extract(sys.argv[1])
         finally:
             test.doCleanups()
     else:

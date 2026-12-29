@@ -267,14 +267,7 @@ func TestManagedDesktopQueue(t *testing.T) {
 					data, e := os.ReadFile(filepath.Join(root, file))
 					check(t, e)
 					trace := core.WebsiteTrace{Thread: "thread", Message: "00000000-0000-4000-8000-000000000001", Execution: "00000000-0000-4000-8000-000000000002", Job: call.Job}
-					cmd := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "../../clients/browser/test_muse_original.py", string(media))
-					cmd.Stderr = os.Stderr
-					extracted, e := cmd.Output()
-					check(t, e)
-					if !bytes.Equal(extracted, data) {
-						t.Fatal("viewer changed original")
-					}
-					reader := &offlineOriginal{data: extracted, mime: mime}
+					reader := &offlineOriginal{data: data, mime: mime}
 					collect := func() error { return q.Collect(ctx, media, task.Intent.Task, call.Key, reader) }
 					reader.seen = core.DesktopEvidence{Proof: strings.Repeat("1", 64), Trace: trace}
 					if collect() != core.ErrAccess {
@@ -294,10 +287,25 @@ func TestManagedDesktopQueue(t *testing.T) {
 					request("GET", path, token, nil, 409)
 					q, e = channel.NewDesktopQueue(ctx, db, sc, proof, host)
 					check(t, e)
-					reader.replace = false
-					check(t, collect())
-					check(t, collect())
-					if opens != 1 || reader.lookups != 4 || reader.fetches != 2 || request("GET", path, token, nil, 200) != string(data) {
+					reads := 0
+					open := func(ctx context.Context, job core.WebsiteJob) (io.ReadWriteCloser, error) {
+						reads++
+						if job.Job != trace.Job || job.Account != account || job.Media != media {
+							return nil, core.ErrConflict
+						}
+						process = exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "../../clients/browser/test_muse_original.py", string(media))
+						process.Stderr = os.Stderr
+						out, e := process.StdoutPipe()
+						check(t, e)
+						in, e := process.StdinPipe()
+						check(t, e)
+						check(t, process.Start())
+						return desktopProcess{out, in}, nil
+					}
+					check(t, q.CollectStream(ctx, media, task.Intent.Task, call.Key, open))
+					check(t, process.Wait())
+					check(t, q.CollectStream(ctx, media, task.Intent.Task, call.Key, open))
+					if opens != 1 || reads != 1 || reader.lookups != 3 || reader.fetches != 1 || request("GET", path, token, nil, 200) != string(data) {
 						t.Fatal("original not recovered exactly once")
 					}
 					enabled = true

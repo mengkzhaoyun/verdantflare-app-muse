@@ -3,6 +3,7 @@ from base64 import b64decode
 from dataclasses import dataclass
 from hashlib import sha256
 import re
+import json
 
 from muse_composer import ComposerStopped, Trace
 from muse_image import inspect_image
@@ -149,3 +150,39 @@ def read_viewer(page, media, trace, *, current, identify, expected_digest=None):
                     item.dispose()
                 except Exception:
                     pass
+
+def transfer_original(result, *, observe, source, sink):
+    """Private binary pipe for a single output. Reobserve the pinned viewer
+    and owner before both headers and each authorized chunk.
+    """
+    media = {"image/webp": "image", "video/mp4": "video"}.get(result.mime)
+    trace = result.trace
+    if (not trace.matches(media) or not 0 < len(result.content) <= 268435456
+            or sha256(result.content).hexdigest() != result.digest):
+        raise ComposerStopped("original_mismatch")
+
+    def verify():
+        proof, seen = observe()
+        if (not isinstance(proof, str) or not re.fullmatch("[a-f0-9]{64}", proof)
+                or seen != trace):
+            raise ComposerStopped("original_access_changed")
+        return proof
+
+    def write(data):
+        if sink.write(data) != len(data):
+            raise ComposerStopped("original_transfer_interrupted")
+        sink.flush()
+
+    def header(phase, *fields):
+        row = [phase, media, proof, trace.thread, trace.message, trace.execution, trace.job, *fields]
+        write(json.dumps(row, separators=(",", ":")).encode("ascii") + b"\n")
+
+    proof = verify()
+    header("original-v1", result.mime, str(len(result.content)), result.digest)
+    for start in range(0, len(result.content), 196608):
+        if source.read(1) != bytes([1]) or verify() != proof:
+            raise ComposerStopped("original_access_changed")
+        write(memoryview(result.content)[start:start+196608])
+    if verify() != proof:
+        raise ComposerStopped("original_access_changed")
+    header("complete-v1")
