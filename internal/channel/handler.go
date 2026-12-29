@@ -217,6 +217,14 @@ func (h Handler) create(w http.ResponseWriter, r *http.Request) {
 		failure(w, err)
 		return
 	}
+	// Enqueue can return a previous call on an idempotent POST. Its grant
+	// epoch must still be visible, just as it is for a GET by the same key.
+	if h.RequireCurrentGrant {
+		if err := h.Store.CheckVisible(r.Context(), p.Scope, c.ID, p.Media); err != nil {
+			failure(w, err)
+			return
+		}
+	}
 	send(w, c)
 }
 func (h Handler) byKey(w http.ResponseWriter, r *http.Request) {

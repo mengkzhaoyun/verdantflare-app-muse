@@ -1,0 +1,183 @@
+package workbench
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/verdantflarehub/verdantflare-app-muse/internal/channel"
+	"github.com/verdantflarehub/verdantflare-app-muse/internal/core"
+)
+
+type writerCloser struct{ io.Writer }
+
+func (writerCloser) Close() error { return nil }
+
+type desktopProcess struct {
+	io.ReadCloser
+	io.WriteCloser
+}
+
+func (p desktopProcess) Close() error {
+	p.WriteCloser.Close()
+	return p.ReadCloser.Close()
+}
+
+func TestManagedDesktopQueue(t *testing.T) {
+	for _, media := range []core.Media{core.Image, core.Video} {
+		t.Run(string(media), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+			defer cancel()
+			db, err := core.Open(ctx, filepath.Join(t.TempDir(), "orders.db"))
+			check(t, err)
+			defer db.Close()
+			sc := core.Scope{Org: "org", User: "owner", Project: "project"}
+			key := func() string { return rand.Text() + rand.Text() }
+			c := Credentials{"station", key(), key(), key()}
+			ib, vb := key(), key()
+			token, budget, selector := c.Image, ib, "engine"
+			if media == core.Video {
+				token, budget, selector = c.Video, vb, "route"
+			}
+			// Same synthetic profile as the offline Chromium fixture.
+			const proof = "2183e51b628725b7f9e177be0575704c03cf625a6a8002ade381f7bb1bb2bb66"
+			identity, _ := json.Marshal([]string{"muse-orders-v1", sc.Org, sc.User, sc.Project, proof})
+			account := fmt.Sprintf("muse_%x", sha256.Sum256(identity))
+			model := "muse-" + string(media) + "-2"
+			params, _ := json.Marshal(map[string]string{selector: "muse", "project_id": sc.Project, "model": model, "prompt": "test prompt"})
+			body, _ := json.Marshal(map[string]any{"schema_version": 1, "domain_task_id": "task-composer", "idempotency_key": "composer", "channel_account_id": account, "model_id": model, "operation": "generate", "input_sha256": fmt.Sprintf("%x", sha256.Sum256(params))})
+			var task channel.ProjectTask
+			task.Scope.Org, task.Scope.User, task.Scope.Project = sc.Org, sc.User, sc.Project
+			task.Media, task.Kind, task.Purpose = media, "text", "generate"
+			check(t, json.Unmarshal(body, &task.Intent))
+			enabled, opens := false, 0
+			stopOnOpen := false
+			var rejected bytes.Buffer
+			var process *exec.Cmd
+			host := channel.DesktopHost{
+				Account: account,
+				Allowed: func(p channel.Principal, m, op string) bool {
+					return enabled && p.Media == media && m == model && op == string(media)+".generate"
+				},
+				Lookup: func(_ context.Context, p channel.Principal, id string) (channel.ProjectTask, error) {
+					if p.Scope != sc || p.Media != media || id != "task-composer" {
+						return channel.ProjectTask{}, core.ErrAccess
+					}
+					return task, nil
+				},
+				Open: func(ctx context.Context, r core.Request) (io.ReadWriteCloser, []byte, []core.ReferenceData, error) {
+					if stopOnOpen {
+						enabled = false
+						payload, _ := json.Marshal([]string{proof, "check"})
+						return desktopProcess{io.NopCloser(bytes.NewReader(append(payload, '\n'))), writerCloser{&rejected}}, nil, nil, nil
+					}
+					opens++
+					if os.Getenv("MUSE_BROWSER_TEST") != "1" {
+						return nil, nil, nil, core.ErrBusy
+					}
+					process = exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "../core/testdata/composer.py", string(r.Media), "normal")
+					process.Stderr = os.Stderr
+					out, e := process.StdoutPipe()
+					check(t, e)
+					in, e := process.StdinPipe()
+					check(t, e)
+					check(t, process.Start())
+					_, e = io.WriteString(in, account+"\n")
+					check(t, e)
+					return desktopProcess{out, in}, nil, nil, nil
+				},
+			}
+			defer func() {
+				if process != nil && process.Process != nil && process.ProcessState == nil {
+					cancel()
+					process.Wait()
+				}
+			}()
+			if _, err := channel.NewDesktopQueue(ctx, db, sc, proof, host); err != core.ErrAccess {
+				t.Fatal("unbound queue")
+			}
+			check(t, db.BindDesktopAccount(ctx, sc, proof))
+			if _, err := channel.NewDesktopQueue(ctx, db, sc, strings.Repeat("2", 64), host); err != core.ErrAccess {
+				t.Fatal("unverified owner")
+			}
+			q, err := channel.NewDesktopQueue(ctx, db, sc, proof, host)
+			check(t, err)
+			_, api, err := ManagedWithDesktop(db, sc, c, ib, vb, q)
+			check(t, err)
+			request := func(method, path, credential string, payload []byte, status int) string {
+				t.Helper()
+				req := httptest.NewRequest(method, path, bytes.NewReader(payload))
+				req.Header.Set("Authorization", "Bearer "+credential)
+				req.Header.Set("X-Caller-Id", string(media)+"-mcp")
+				req.Header.Set("X-Organization-Id", sc.Org)
+				req.Header.Set("X-User-Id", sc.User)
+				req.Header.Set("X-Project-Id", sc.Project)
+				rr := httptest.NewRecorder()
+				api.ServeHTTP(rr, req)
+				if rr.Code != status || strings.Contains(rr.Body.String(), proof) || strings.Contains(rr.Body.String(), account) {
+					t.Fatalf("unexpected response %d", rr.Code)
+				}
+				return rr.Body.String()
+			}
+			quote := []byte(fmt.Sprintf(`{"action":"quote","operation":"%s.generate","model_id":"%s","spec":{},"count":1}`, media, model))
+			request("POST", "/v1/calls", budget, body, 403)
+			request("POST", "/v1/calls", token, body, 503)
+			enabled = true
+			request("POST", "/v1/calls", token, body, 403)
+			request("POST", "/v1/budget", budget, quote, 422)
+			check(t, db.SetGrant(ctx, sc.Org, account, media, true))
+			if !strings.Contains(request("POST", "/v1/budget", budget, quote, 200), `"status":"unknown"`) {
+				t.Fatal("incorrectly priced")
+			}
+			queued := request("POST", "/v1/calls", token, body, 200)
+			if !strings.Contains(queued, `"state":"queued"`) || queued != request("POST", "/v1/calls", token, body, 200) {
+				t.Fatal("duplicate submission")
+			}
+			original := task.Intent.Digest
+			task.Intent.Digest = strings.Repeat("a", 64)
+			if err = q.DispatchNext(ctx); err != core.ErrConflict {
+				t.Fatal("mutated task", err)
+			}
+			task.Intent.Digest = original
+			enabled = false
+			if err = q.DispatchNext(ctx); err != core.ErrAccess || opens != 0 {
+				t.Fatal("unexpected handoff", err)
+			}
+			enabled, stopOnOpen = true, true
+			if err = q.DispatchNext(ctx); err != core.ErrAccess || rejected.Len() != 0 {
+				t.Fatal("closed operation acknowledged", err)
+			}
+			enabled, stopOnOpen = true, false
+			err = q.DispatchNext(ctx)
+			if os.Getenv("MUSE_BROWSER_TEST") == "1" {
+				check(t, err)
+				check(t, process.Wait())
+				if !strings.Contains(request("GET", "/v1/calls/by-idempotency/composer", token, nil, 200), `"state":"running"`) {
+					t.Fatal("missing receipt")
+				}
+				if q.DispatchNext(ctx) != core.ErrBusy || opens != 1 {
+					t.Fatal("duplicate browser")
+				}
+			} else if err != core.ErrBusy || opens != 1 {
+				t.Fatal("unexpected open", err)
+			}
+			check(t, db.SetGrant(ctx, sc.Org, account, media, false))
+			request("POST", "/v1/calls", token, body, 403)
+			request("POST", "/v1/budget", budget, quote, 422)
+			check(t, db.SetGrant(ctx, sc.Org, account, media, true))
+			request("GET", "/v1/calls/by-idempotency/composer", token, nil, 404)
+			request("POST", "/v1/calls", token, body, 404)
+		})
+	}
+}

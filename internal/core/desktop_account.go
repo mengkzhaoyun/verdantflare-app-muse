@@ -54,6 +54,16 @@ func (s *Store) CheckDesktopAccount(ctx context.Context, sc Scope, proof string)
 	return nil
 }
 
+// VerifyDesktopOwner links the installation queue to the already bound owner.
+// No email, proof or account lookup is exposed through the order API.
+func (s *Store) VerifyDesktopOwner(ctx context.Context, sc Scope, account, proof string) error {
+	key, err := desktopAccount(sc, proof)
+	if err != nil || key != account {
+		return ErrAccess
+	}
+	return s.CheckDesktopAccount(ctx, sc, proof)
+}
+
 // CheckDesktopCall is the private browser's read-only authorization check.
 // Inspect requires a queued call. During submission the ledger must already
 // hold the exact claim. A login proof alone can never create a media grant.

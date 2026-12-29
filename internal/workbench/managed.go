@@ -33,6 +33,12 @@ func Managed(db *core.Store, sc core.Scope, c Credentials) (management, executio
 
 // ManagedWithBudget optionally accepts separate, price-only domain identities.
 func ManagedWithBudget(db *core.Store, sc core.Scope, c Credentials, imageBudget, videoBudget string) (management, execution http.Handler, err error) {
+	return ManagedWithDesktop(db, sc, c, imageBudget, videoBudget, nil)
+}
+
+// ManagedWithDesktop allows a private installation host to supply a validated
+// desktop queue. Tokens, management routes and read permissions are unchanged.
+func ManagedWithDesktop(db *core.Store, sc core.Scope, c Credentials, imageBudget, videoBudget string, queue *channel.DesktopQueue) (management, execution http.Handler, err error) {
 	if db == nil || strings.TrimSpace(c.Station) == "" || sc.Org == "" || sc.Project == "" || sc.User == "" {
 		return nil, nil, errors.New("missing installation scope")
 	}
@@ -64,6 +70,11 @@ func ManagedWithBudget(db *core.Store, sc core.Scope, c Credentials, imageBudget
 		ui.ServeHTTP(w, r)
 	})
 	handler := domainHandler(db, sc, c, imageBudget, videoBudget)
+	if queue != nil {
+		if err := queue.Attach(&handler, sc); err != nil {
+			return nil, nil, err
+		}
+	}
 	orders := handler.Routes()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
