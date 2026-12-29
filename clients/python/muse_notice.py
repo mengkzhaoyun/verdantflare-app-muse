@@ -42,7 +42,13 @@ class Notice:
             return Orders._id(row[0])
 
     async def handle(self, request):
+        # The domain proxy connects over IPv4 loopback and rebuilds its
+        # upstream headers. Public requests must never act as local notices.
         headers = request.headers
+        if (not request.client or request.client.host != "127.0.0.1"
+                or any(k == "forwarded" or k == "x-real-ip" or k.startswith("x-forwarded-")
+                       for k in headers)):
+            return reply(403)
         auth = headers.getlist("authorization")
         keys = headers.getlist("x-request-id")
         actor = {"x-organization-id": self.scope.organization_id, "x-user-id": self.scope.user_id,

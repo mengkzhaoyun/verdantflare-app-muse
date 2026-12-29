@@ -231,6 +231,12 @@ def collect_slot(scope, task, account, data):
                     res = await api.post(path, json=body, headers=fields)
                     assert res.status_code == status and not res.content, (res.status_code,status)
                     assert res.headers["cache-control"] == "no-store"
+                for field in ("X-Forwarded-For", "Forwarded", "X-Real-IP"):
+                    await check(403, fields=headers | {field: "127.0.0.1"})
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(
+                        app=server.app, client=("192.0.2.1", 1234)), base_url="http://127.0.0.1") as external:
+                    denied = await external.post(path, json=payload, headers=headers)
+                    assert denied.status_code == 403 and not denied.content
                 await check(403, fields=headers | {"Authorization":"Bearer " + cfg["token"]})
                 await check(403, fields=headers | {"X-User-Id":"other"})
                 await check(403, fields=list(headers.items())+[("X-User-Id",user)])
