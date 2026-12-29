@@ -21,6 +21,12 @@ func main() {
 	sc := core.Scope{Org: os.Getenv("MUSE_ORG"), Project: os.Getenv("MUSE_PROJECT"), User: os.Getenv("MUSE_USER")}
 	secret := os.Getenv("MUSE_LOCAL_SECRET")
 	mode := os.Getenv("MUSE_MODE")
+	if mode == "domain-proxy" {
+		if serveDomainProxy(ctx) != nil {
+			log.Fatal("private domain proxy unavailable")
+		}
+		return
+	}
 	if mode != "" && mode != "local" && mode != "managed" {
 		log.Fatal("invalid MUSE_MODE")
 	}
