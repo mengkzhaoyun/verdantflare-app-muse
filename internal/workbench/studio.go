@@ -14,6 +14,8 @@ import (
 const studioVersion = "0.1.13"
 const partSize = 2 << 20
 
+func InstalledVersion() string { return studioVersion }
+
 func studioRoutes(db *core.Store, sc core.Scope, local http.Handler) http.Handler {
 	return studioWithRecovery(db, sc, local, desktopSocket(), nil)
 }

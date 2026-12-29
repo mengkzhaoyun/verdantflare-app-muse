@@ -85,11 +85,8 @@ type instanceRecord struct {
 
 func (d Discovery) read(ctx context.Context, client *http.Client, version string) DesktopRegistration {
 	var empty DesktopRegistration
-	var auth struct {
-		Token string `json:"token"`
-	}
-	if !d.post(ctx, client, "auth/authenticate", "", map[string]string{"name": d.Username, "password": d.Password}, &auth) ||
-		auth.Token == "" || len(auth.Token) > 16384 || strings.ContainsAny(auth.Token, " \r\n\t") {
+	token := d.authenticate(ctx, client)
+	if token == "" {
 		return empty
 	}
 	prefix := "/verdantflare/channels/v1/" + d.ScopeID + "/muse/"
@@ -102,7 +99,7 @@ func (d Discovery) read(ctx context.Context, client *http.Client, version string
 		} `json:"kvs"`
 	}
 	// etcd's JSON gateway encodes bytes as base64 and int64 values as strings.
-	if !d.post(ctx, client, "kv/range", auth.Token, map[string]any{"key": []byte(prefix), "range_end": []byte(strings.TrimSuffix(prefix, "/") + "0"), "limit": 512}, &response) ||
+	if !d.post(ctx, client, "kv/range", token, map[string]any{"key": []byte(prefix), "range_end": []byte(strings.TrimSuffix(prefix, "/") + "0"), "limit": 512}, &response) ||
 		response.More || len(response.KVs) > 512 {
 		return empty
 	}
@@ -152,7 +149,7 @@ func (d Discovery) read(ctx context.Context, client *http.Client, version string
 		ID  string `json:"ID"`
 		TTL int64  `json:"TTL,string"`
 	}
-	if !d.post(ctx, client, "lease/timetolive", auth.Token, map[string]string{"ID": lease}, &ttl) ||
+	if !d.post(ctx, client, "lease/timetolive", token, map[string]string{"ID": lease}, &ttl) ||
 		ttl.ID != lease || ttl.TTL <= 0 {
 		return empty
 	}
@@ -160,4 +157,15 @@ func (d Discovery) read(ctx context.Context, client *http.Client, version string
 		return empty
 	}
 	return DesktopRegistration{Channel: "muse", LeaseValid: true, Capabilities: current.Capabilities}
+}
+
+func (d Discovery) authenticate(ctx context.Context, client *http.Client) string {
+	var auth struct {
+		Token string `json:"token"`
+	}
+	if !d.post(ctx, client, "auth/authenticate", "", map[string]string{"name": d.Username, "password": d.Password}, &auth) ||
+		auth.Token == "" || len(auth.Token) > 16384 || strings.ContainsAny(auth.Token, " \r\n\t") {
+		return ""
+	}
+	return auth.Token
 }

@@ -16,11 +16,11 @@ type DesktopRegistration struct {
 }
 
 type DesktopDeclaration struct {
-	ID        string     `json:"capability_id"`
-	Media     core.Media `json:"type"`
-	Model     string     `json:"model_id"`
-	Operation string     `json:"operation"`
-	State     string     `json:"execution_state"`
+	ID        string     `json:"capability_id" yaml:"capability_id"`
+	Media     core.Media `json:"type" yaml:"type"`
+	Model     string     `json:"model_id" yaml:"model_id"`
+	Operation string     `json:"operation" yaml:"operation"`
+	State     string     `json:"execution_state" yaml:"execution_state"`
 }
 
 type DesktopEntry struct {
@@ -33,7 +33,10 @@ func (q *DesktopQueue) declarations(p Principal) []DesktopDeclaration {
 	if q == nil || p.Scope != q.scope || (p.Media != core.Image && p.Media != core.Video) || q.host.Registration == nil {
 		return nil
 	}
-	snapshot := q.host.Registration(p)
+	return declared(q.host.Registration(p), p.Media)
+}
+
+func declared(snapshot DesktopRegistration, media core.Media) []DesktopDeclaration {
 	if snapshot.Channel != "muse" || !snapshot.LeaseValid || len(snapshot.Capabilities) > 64 {
 		return nil
 	}
@@ -45,11 +48,11 @@ func (q *DesktopQueue) declarations(p Principal) []DesktopDeclaration {
 			return nil
 		}
 		seen[row.ID] = true
-		if row.Media != p.Media {
+		if row.Media != media {
 			continue
 		}
-		if row.Model != "muse-"+string(p.Media)+"-2" || operations[row.Operation] ||
-			!(row.Operation == string(p.Media)+".generate" || (p.Media == core.Image && row.Operation == "image.edit")) {
+		if row.Model != "muse-"+string(media)+"-2" || operations[row.Operation] ||
+			!(row.Operation == string(media)+".generate" || (media == core.Image && row.Operation == "image.edit")) {
 			return nil
 		}
 		switch row.State {

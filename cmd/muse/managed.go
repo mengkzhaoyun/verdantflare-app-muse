@@ -18,6 +18,10 @@ func serveManaged(ctx context.Context, db *core.Store, sc core.Scope) error {
 	if err != nil {
 		return err
 	}
+	publisher, err := catalogPublisher(sc)
+	if err != nil {
+		return errors.New("invalid catalog publisher configuration")
+	}
 	host := os.Getenv("MUSE_BIND")
 	if host == "" {
 		host = "127.0.0.1"
@@ -45,6 +49,17 @@ func serveManaged(ctx context.Context, db *core.Store, sc core.Scope) error {
 		return s
 	}
 	a, b := start(api, execution), start(ui, management)
+	if publisher != nil {
+		run, stop := context.WithCancel(ctx)
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			if publisher.Run(run, db.Ready) != nil && run.Err() == nil {
+				log.Print("Muse catalog publication stopped")
+			}
+		}()
+		defer func() { stop(); <-stopped }()
+	}
 	log.Printf("Muse execution=%s management=%s", api.Addr(), ui.Addr())
 	select {
 	case <-ctx.Done():
@@ -82,4 +97,33 @@ func managedRoutes(db *core.Store, sc core.Scope) (http.Handler, http.Handler, e
 		return workbench.ManagedWithBudget(db, sc, c, imageBudget, videoBudget)
 	}
 	return workbench.ManagedWithRecovery(db, sc, c, imageBudget, videoBudget, cfg)
+}
+
+func catalogPublisher(sc core.Scope) (*channel.CatalogPublisher, error) {
+	switch os.Getenv("MUSE_CATALOG_PUBLISH") {
+	case "":
+		return nil, nil
+	case "read-only":
+	default:
+		return nil, core.ErrInvalid
+	}
+	d := channel.Discovery{Endpoint: os.Getenv("CHANNEL_DISCOVERY_ETCD_URL"), ScopeID: os.Getenv("CHANNEL_DISCOVERY_SCOPE_ID"), Username: os.Getenv("MUSE_CATALOG_USERNAME"), Password: os.Getenv("MUSE_CATALOG_PASSWORD")}
+	if d.Username == os.Getenv("ETCD_USERNAME") || os.Getenv("MUSE_DESKTOP") != "enabled" ||
+		os.Getenv("ETCD_USERNAME") == "" || os.Getenv("ETCD_PASSWORD") == "" {
+		return nil, core.ErrInvalid
+	}
+	for _, key := range []string{"ETCD_PASSWORD", "MUSE_MANAGEMENT_TOKEN", "MUSE_IMAGE_TOKEN", "MUSE_VIDEO_TOKEN", "MUSE_IMAGE_BUDGET_TOKEN", "MUSE_VIDEO_BUDGET_TOKEN", "MUSE_IMAGE_LOOKUP_TOKEN", "MUSE_VIDEO_LOOKUP_TOKEN", "MUSE_IMAGE_FRAME_TOKEN", "MUSE_IMAGE_INPUT_TOKEN", "MUSE_VIDEO_INPUT_TOKEN"} {
+		if d.Password == os.Getenv(key) {
+			return nil, core.ErrInvalid
+		}
+	}
+	if d.Endpoint == "" || d.ScopeID == "" {
+		return nil, core.ErrInvalid
+	}
+	f, err := os.Open("/etc/muse/channel.yaml")
+	if err != nil {
+		return nil, core.ErrInvalid
+	}
+	defer f.Close()
+	return channel.NewCatalogPublisher(d, sc, workbench.InstalledVersion(), f)
 }

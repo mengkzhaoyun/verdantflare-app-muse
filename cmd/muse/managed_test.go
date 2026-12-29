@@ -71,3 +71,26 @@ func TestRecoveryConfiguration(t *testing.T) {
 		t.Fatal("discovery must preserve recovery gate")
 	}
 }
+
+func TestCatalogPublisherOptIn(t *testing.T) {
+	sc := core.Scope{Org: "org", User: "owner", Project: "project"}
+	t.Setenv("MUSE_CATALOG_PUBLISH", "")
+	if p, e := catalogPublisher(sc); p != nil || e != nil {
+		t.Fatal("default startup published")
+	}
+	t.Setenv("MUSE_CATALOG_PUBLISH", "enabled")
+	if _, e := catalogPublisher(sc); e == nil {
+		t.Fatal("executable catalog accepted")
+	}
+	t.Setenv("MUSE_CATALOG_PUBLISH", "read-only")
+	t.Setenv("MUSE_DESKTOP", "enabled")
+	t.Setenv("ETCD_USERNAME", "reader")
+	t.Setenv("MUSE_CATALOG_USERNAME", "writer")
+	t.Setenv("CHANNEL_DISCOVERY_ETCD_URL", "https://etcd.verdantflare-station.svc.cluster.local:2379")
+	t.Setenv("CHANNEL_DISCOVERY_SCOPE_ID", "test")
+	t.Setenv("ETCD_PASSWORD", "same")
+	t.Setenv("MUSE_CATALOG_PASSWORD", "same")
+	if _, e := catalogPublisher(sc); e != core.ErrInvalid {
+		t.Fatal("shared credential")
+	}
+}
