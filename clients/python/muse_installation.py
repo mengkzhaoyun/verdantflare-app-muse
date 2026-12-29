@@ -26,7 +26,7 @@ def _config(media, role):
     credentials = [domain + "_PROJECT_SERVICE_TOKEN", "MUSE_MANAGEMENT_TOKEN"]
     for other in ("IMAGE", "VIDEO"):
         credentials.extend("MUSE_" + other + "_" + name
-                           for name in ("TOKEN", "LOOKUP_TOKEN", "BUDGET_TOKEN", "INPUT_TOKEN", "FRAME_TOKEN"))
+                           for name in ("TOKEN", "LOOKUP_TOKEN", "BUDGET_TOKEN", "INPUT_TOKEN", "FRAME_TOKEN", "COLLECT_TOKEN"))
     if (not token or any(token == env.get(k) for k in credentials if k != key)
             or not env.get(domain + "_PROJECT_SERVICE_TOKEN")
             or not env.get(domain + "_PROJECT_SERVICE_URL")):

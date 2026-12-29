@@ -90,11 +90,18 @@ func managedRoutes(db *core.Store, sc core.Scope) (http.Handler, http.Handler, e
 			cfg.Readers[media] = channel.TextReaderBinding{Origin: origin, Token: token}
 		}
 	}
+	cfg.Collectors = make(map[core.Media]channel.TextReaderBinding)
+	for media, prefix := range map[core.Media]string{core.Image: "MUSE_IMAGE_COLLECT_", core.Video: "MUSE_VIDEO_COLLECT_"} {
+		origin, token := os.Getenv(prefix+"ORIGIN"), os.Getenv(prefix+"TOKEN")
+		if origin != "" || token != "" {
+			cfg.Collectors[media] = channel.TextReaderBinding{Origin: origin, Token: token}
+		}
+	}
 	if os.Getenv("CHANNEL_DISCOVERY_ETCD_URL") != "" || os.Getenv("CHANNEL_DISCOVERY_SCOPE_ID") != "" {
 		cfg.Discovery = &channel.Discovery{Endpoint: os.Getenv("CHANNEL_DISCOVERY_ETCD_URL"), ScopeID: os.Getenv("CHANNEL_DISCOVERY_SCOPE_ID"), Username: os.Getenv("ETCD_USERNAME"), Password: os.Getenv("ETCD_PASSWORD")}
 	}
 	cfg.Frame = channel.TextReaderBinding{Origin: os.Getenv("MUSE_IMAGE_FRAME_ORIGIN"), Token: os.Getenv("MUSE_IMAGE_FRAME_TOKEN")}
-	if len(cfg.Readers) == 0 && cfg.Discovery == nil && cfg.Frame == (channel.TextReaderBinding{}) {
+	if len(cfg.Collectors) == 0 && len(cfg.Readers) == 0 && cfg.Discovery == nil && cfg.Frame == (channel.TextReaderBinding{}) {
 		return workbench.ManagedWithBudget(db, sc, c, imageBudget, videoBudget)
 	}
 	return workbench.ManagedWithRecovery(db, sc, c, imageBudget, videoBudget, cfg)

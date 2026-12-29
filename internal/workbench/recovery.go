@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"sync"
 	"sync/atomic"
 
@@ -16,10 +17,11 @@ import (
 
 // Recovery is deliberately independent of submission and catalog registration.
 type RecoveryConfig struct {
-	Frame     channel.TextReaderBinding
-	Account   string
-	Readers   map[core.Media]channel.TextReaderBinding
-	Discovery *channel.Discovery
+	Collectors map[core.Media]channel.TextReaderBinding
+	Frame      channel.TextReaderBinding
+	Account    string
+	Readers    map[core.Media]channel.TextReaderBinding
+	Discovery  *channel.Discovery
 }
 
 type recoverySession struct {
@@ -32,6 +34,7 @@ type recoverySession struct {
 }
 
 type desktopRecovery struct {
+	collect      channel.CollectionNotice
 	frame        *channel.DesktopHost
 	attach       func(context.Context, *recoverySession, string) error
 	registration func(channel.Principal) channel.DesktopRegistration
@@ -63,6 +66,9 @@ func managedRecovery(db *core.Store, sc core.Scope, c Credentials, imageBudget, 
 		return nil, nil, err
 	}
 	d := &desktopRecovery{account: cfg.Account, lookup: lookup}
+	if err = d.bindCollection(sc, c, cfg, imageBudget, videoBudget); err != nil {
+		return nil, nil, err
+	}
 	if cfg.Frame != (channel.TextReaderBinding{}) {
 		video, ok := cfg.Readers[core.Video]
 		if !ok {
@@ -89,6 +95,24 @@ func managedRecovery(db *core.Store, sc core.Scope, c Credentials, imageBudget, 
 		}
 	}
 	return managedHandlers(db, sc, c, imageBudget, videoBudget, nil, socket, d)
+}
+
+func (d *desktopRecovery) bindCollection(sc core.Scope, c Credentials, cfg RecoveryConfig, ib, vb string) error {
+	reserved := []string{c.Management, c.Image, c.Video, ib, vb, cfg.Frame.Token}
+	if cfg.Discovery != nil {
+		reserved = append(reserved, cfg.Discovery.Password)
+	}
+	for _, b := range cfg.Readers {
+		reserved = append(reserved, b.Token)
+	}
+	for media := range cfg.Collectors {
+		if _, ok := cfg.Readers[media]; !ok {
+			return core.ErrInvalid
+		}
+	}
+	var err error
+	d.collect, err = channel.NewCollectionNotice(sc, c.Station, cfg.Collectors, reserved...)
+	return err
 }
 
 func (d *desktopRecovery) verified(ctx context.Context, db *core.Store, sc core.Scope, id, proof, socket string) {
@@ -123,15 +147,45 @@ func (s *recoverySession) claim(request string) bool {
 var recoveryID = regexp.MustCompile("^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,191}$")
 
 func (d *desktopRecovery) handler(client *http.Client, scope string, frame bool) http.Handler {
+	return d.operation(client, scope, frame, nil)
+}
+
+func (d *desktopRecovery) collectionHandler(client *http.Client, scope string, db *core.Store, sc core.Scope) http.Handler {
+	return d.operation(client, scope, false, func(ctx context.Context, id string, slot int, request string) error {
+		call, err := db.Get(ctx, sc, id)
+		if err != nil || call.Account != d.account || d.collect == nil {
+			return core.ErrAccess
+		}
+		if _, _, err = db.WorkOriginal(ctx, sc, id, slot); err != nil {
+			return err
+		}
+		return d.collect(ctx, call, slot, request)
+	})
+}
+
+func (d *desktopRecovery) operation(client *http.Client, scope string, frame bool, collect func(context.Context, string, int, string) error) http.Handler {
 	payload, _ := json.Marshal(map[string]string{"scope": scope})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		request := single(r, "X-Request-Id")
 		var args []string
+		count := 2
+		if collect != nil {
+			count = 3
+		}
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 512))
 		if r.URL.RawQuery != "" || single(r, "Content-Type") != "application/json" || !recoveryID.MatchString(request) ||
-			dec.Decode(&args) != nil || dec.Decode(new(any)) != io.EOF || len(args) != 2 || !recoveryID.MatchString(args[0]) || !sessionID.MatchString(args[1]) {
+			dec.Decode(&args) != nil || dec.Decode(new(any)) != io.EOF || len(args) != count || !recoveryID.MatchString(args[0]) || !sessionID.MatchString(args[1]) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
+		}
+		slot := 0
+		if collect != nil {
+			var err error
+			slot, err = strconv.Atoi(args[2])
+			if err != nil || slot < 0 || strconv.Itoa(slot) != args[2] {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 		}
 		s := d.session.Load()
 		if s == nil || !d.busy.TryLock() {
@@ -146,6 +200,14 @@ func (d *desktopRecovery) handler(client *http.Client, scope string, frame bool)
 		}
 		if revision != args[1] || d.session.Load() != s || !s.claim(request) {
 			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		if collect != nil {
+			if collect(r.Context(), args[0], slot, request) != nil {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		recoverOrder := s.recover

@@ -186,6 +186,33 @@ def collect_slot(scope, task, account, data):
     from unittest.mock import patch
     from uuid import uuid4
 
+    async def notify(client):
+        client.headers["Authorization"] = "Bearer fixture"
+        headers = {k: v[0] for k,v in json.loads(cfg["headers"]).items()
+                   if k.lower().startswith("x-") or k.lower() in ("authorization","content-type")}
+        path = "/internal/muse/collect"
+        payload = json.loads(cfg["payload"])
+        assert payload[0] == media and payload[2] == "0"
+        with patch.dict(os.environ, {prefix+"COLLECT_TOKEN":cfg["secret"], "MUSE_STATION":"station"}), patch(
+                "muse_collection._station", return_value=nullcontext(client)) as factory:
+            async with server._muse_collection(server.app), httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=server.app), base_url="http://127.0.0.1") as api:
+                async def check(status, body=payload, fields=headers):
+                    res = await api.post(path, json=body, headers=fields)
+                    assert res.status_code == status and not res.content, (res.status_code,status)
+                    assert res.headers["cache-control"] == "no-store"
+                await check(403, fields=headers | {"Authorization":"Bearer " + cfg["token"]})
+                await check(403, fields=headers | {"X-User-Id":"other"})
+                await check(403, fields=list(headers.items())+[("X-User-Id",user)])
+                await check(400, ["other",payload[1],"0"])
+                await check(409, [media,"absent","0"])
+                factory.assert_not_called()
+                await check(204)
+                await check(409)
+                factory.assert_called_once_with(media)
+        saved = json.loads((Path(work)/(media+"0.json")).read_text())
+        return {k:saved[k] for k in ("store_id","artifact_id","version_id")}
+
     async def schedule(client):
         request = str(uuid4())
         client.headers["Authorization"] = "Bearer fixture"
@@ -217,7 +244,7 @@ def collect_slot(scope, task, account, data):
 
     def collect(client):
         try:
-            return asyncio.run(schedule(client))
+            return asyncio.run(notify(client) if "secret" in cfg else schedule(client))
         finally:
             assert not hasattr(server.app.state, "muse_collect")
 

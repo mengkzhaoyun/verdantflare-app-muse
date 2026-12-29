@@ -55,6 +55,9 @@ func desktopControllerRoutes(mux *http.ServeMux, sc core.Scope, socket string, d
 	client, scope := desktopClient(sc, socket)
 	if recovery != nil {
 		mux.Handle("POST /internal/muse/recover-text", recovery.handler(client, scope, false))
+		if recovery.collect != nil {
+			mux.Handle("POST /internal/muse/collect", recovery.collectionHandler(client, scope, db, sc))
+		}
 		if recovery.frame != nil {
 			mux.Handle("POST /internal/muse/recover-frame", recovery.handler(client, scope, true))
 		}

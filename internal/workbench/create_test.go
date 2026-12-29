@@ -184,6 +184,64 @@ func testManagedCreate(t *testing.T, collect core.Media) {
 				}
 				first = task
 			}
+			register := func(call core.Call, resume bool) string {
+				args := map[string]string{"origin": server.URL, "token": token, "account": account, "task": first}
+				var fixed string
+				if !resume {
+					check(t, run(ctx, "register", args, &fixed))
+					return fixed
+				}
+				secret := key()
+				out := make(chan string, 1)
+				target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != "POST" || r.URL.RequestURI() != "/internal/muse/collect" {
+						w.WriteHeader(400)
+						return
+					}
+					body, e := io.ReadAll(r.Body)
+					if e != nil {
+						w.WriteHeader(400)
+						return
+					}
+					headers, _ := json.Marshal(r.Header)
+					args["headers"], args["payload"], args["secret"] = string(headers), string(body), secret
+					var version string
+					if run(ctx, "register", args, &version) != nil {
+						w.WriteHeader(409)
+						return
+					}
+					out <- version
+					w.Header().Set("Cache-Control", "no-store")
+					w.WriteHeader(204)
+				}))
+				defer target.Close()
+				config := cfg.RecoveryConfig
+				config.Collectors = map[core.Media]channel.TextReaderBinding{media: {Origin: target.URL, Token: token}}
+				if _, _, e := managedRecovery(db, sc, c, "", "", config, socket); e == nil {
+					t.Fatal("execution token reused")
+				}
+				config.Collectors[media] = channel.TextReaderBinding{Origin: target.URL, Token: secret}
+				desk, execAPI, e := managedRecovery(db, sc, c, "", "", config, socket)
+				check(t, e)
+				post := func(h http.Handler, id, slot string) int {
+					data, _ := json.Marshal([]string{call.ID, "abcdefff-0000-4000-8000-000000000002", slot})
+					req := httptest.NewRequestWithContext(ctx, "POST", "/internal/muse/collect", bytes.NewReader(data))
+					for k, v := range map[string]string{"X-Station-Id": c.Station, "X-User-Id": sc.User, "X-Organization-Id": sc.Org, "X-Project-Id": sc.Project, "X-Request-Id": id, "Authorization": "Bearer " + c.Management, "Content-Type": "application/json"} {
+						req.Header.Set(k, v)
+					}
+					rr := httptest.NewRecorder()
+					h.ServeHTTP(rr, req)
+					return rr.Code
+				}
+				if post(desk, "early", "0") != 409 || post(execAPI, "wrong-port", "0") == 204 {
+					t.Fatal("collection bypassed management")
+				}
+				verify(desk)
+				if post(desk, "bad", "00") != 400 || post(desk, "absent", "1") != 409 || post(desk, "final", "0") != 204 || post(desk, "final", "0") != 409 {
+					t.Fatal("collection request")
+				}
+				return <-out
+			}
 			p := channel.Principal{Scope: sc, Media: media}
 			if _, err = wrong(ctx, p, first); err == nil {
 				t.Fatal("execution credential read task")
@@ -215,8 +273,7 @@ func testManagedCreate(t *testing.T, collect core.Media) {
 				check(t, db.Deliver(ctx, bind, job, 0, data))
 				var version string
 				for range 2 {
-					var fixed string
-					check(t, run(ctx, "register", map[string]string{"origin": server.URL, "token": token, "account": account, "task": first}, &fixed))
+					fixed := register(call, version != "")
 					if fixed == "" || version != "" && version != fixed || posts.Load() != 1 {
 						t.Fatal("duplicate or changed image")
 					}
@@ -308,8 +365,7 @@ func testManagedCreate(t *testing.T, collect core.Media) {
 				checkFrameRecovery(t, ctx, db, sc, c, cfg.RecoveryConfig, socket, verify, call, work, &projectCalls, &denyAt)
 				var version string
 				for range 2 {
-					var fixed string
-					check(t, run(ctx, "register", map[string]string{"origin": server.URL, "token": token, "account": account, "task": first}, &fixed))
+					fixed := register(call, version != "")
 					if fixed == "" || version != "" && version != fixed {
 						t.Fatal("changed original version")
 					}

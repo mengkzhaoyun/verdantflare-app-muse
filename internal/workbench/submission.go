@@ -110,6 +110,9 @@ func managedSubmission(db *core.Store, sc core.Scope, c Credentials, ib, vb stri
 		}
 	}
 	d := &desktopRecovery{account: cfg.Account, lookup: history}
+	if err = d.bindCollection(sc, c, cfg.RecoveryConfig, ib, vb); err != nil {
+		return nil, nil, nil, err
+	}
 	if host.Frame != nil {
 		d.frame = &channel.DesktopHost{Account: cfg.Account, Lookup: lookup, Frame: host.Frame}
 	}
