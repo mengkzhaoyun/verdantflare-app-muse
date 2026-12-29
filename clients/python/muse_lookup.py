@@ -27,20 +27,32 @@ class TextIntentReader:
         identity = json.loads(raw.decode("utf-8"))
         video = (self.media == "video" and isinstance(identity, list)
                  and identity[:6] == ["video-v1", *self.prefix[1:]])
-        if not isinstance(identity, list) or len(identity) != 7 or (not video and identity[:-1] != self.prefix):
+        image = (self.media == "image" and isinstance(identity, list)
+                 and identity[:6] == ["image-v1", *self.prefix[1:]])
+        if not isinstance(identity, list) or len(identity) != 7 or (
+                not video and not image and identity[:-1] != self.prefix):
             raise ValueError
         task = Orders._id(identity[-1])
         if self.authorized(self.scope, self.media, self.account, task) is not True:
             raise ValueError
-        row = self.journal.load(self.store, media=self.media, scope=self.scope,
-                                account=self.account, task=task)
+        args = dict(media=self.media, scope=self.scope, account=self.account, task=task)
+        if image:
+            args["resolve_image"] = True
+        row = self.journal.load(self.store, **args)
         binding = row.binding()
         response = [identity, binding["intent"]]
         if video and binding["kind"] == "task_output" and binding["purpose"] == "first_frame":
             frame = row.frame
             response.append([frame.image_task, str(frame.slot), frame.artifact_id, frame.sha256])
+        elif image and binding["kind"] == "user_import" and binding["purpose"] in ("edit", "reference"):
+            pins = [row.purpose, row.scope.revision_id]
+            if row.pin:
+                pins.extend((row.pin.artifact_id, row.pin.sha256))
+            for ref in row.references:
+                pins.extend((ref.artifact_id, ref.sha256))
+            response.append(pins)
         elif binding["kind"] == "text" and binding["purpose"] == "generate":
-            if video:
+            if video or image:
                 response.append([])
         else:
             raise ValueError

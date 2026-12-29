@@ -86,12 +86,10 @@ func (s desktopSender) open(ctx context.Context, r core.Request) (io.ReadWriteCl
 	return conn, data, refs, nil
 }
 
-// ProjectImageHost belongs to the installation. Lookup must resolve all
-// Image tasks (including text) with fresh project authorization. Read retrieves
+// ProjectImageHost belongs to the installation. Read retrieves
 // the pinned project revision and ordered inputs, never the latest versions.
 type ProjectImageHost struct {
-	Lookup func(context.Context, channel.Principal, string) (channel.ProjectTask, error)
-	Read   func(context.Context, core.Request) ([]byte, []core.ReferenceData, error)
+	Read func(context.Context, core.Request) ([]byte, []core.ReferenceData, error)
 }
 
 // SubmissionConfig is supplied by the installation. Registration and Allowed
@@ -123,7 +121,8 @@ func managedSubmission(db *core.Store, sc core.Scope, c Credentials, ib, vb stri
 	}
 	if cfg.Projects != nil {
 		projects := *cfg.Projects
-		if _, ok := cfg.Readers[core.Image]; !ok || projects.Lookup == nil || projects.Read == nil {
+		imageLookup, e := channel.NewProjectImageLookup(sc, cfg.Account, cfg.Readers[core.Image])
+		if e != nil || projects.Read == nil {
 			return nil, nil, nil, core.ErrInvalid
 		}
 		cfg.Projects = &projects
@@ -135,7 +134,7 @@ func managedSubmission(db *core.Store, sc core.Scope, c Credentials, ib, vb stri
 			if p.Scope != sc || !recoveryID.MatchString(id) {
 				return channel.ProjectTask{}, core.ErrAccess
 			}
-			return projects.Lookup(ctx, p, id)
+			return imageLookup(ctx, p, id)
 		}
 	}
 	reserved := map[string]bool{c.Management: true, c.Image: true, c.Video: true, ib: true, vb: true}

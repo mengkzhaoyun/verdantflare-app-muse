@@ -50,7 +50,7 @@ class IntentReader:
         if not row:
             raise ProjectMismatch("submission_unavailable")
 
-    def load(self, store, *, media, scope, account, task, for_submission=False):
+    def load(self, store, *, media, scope, account, task, for_submission=False, resolve_image=False):
         """Resume by authorized identity and task ID without trusting the live parameters."""
         identity = (scope.organization_id, media, Orders._id(task))
         uri = Path(self.path).absolute().as_uri() + "?mode=ro"
@@ -60,6 +60,12 @@ class IntentReader:
         if not row:
             raise ProjectMismatch("missing_original_intent")
         binding = json.loads(row[0])
+        if resolve_image:
+            from muse_task import TextScope
+            if media != "image" or not isinstance(scope, TextScope):
+                raise ProjectMismatch("wrong_task_scope")
+            if binding["kind"] == "user_import":
+                scope = ProjectScope(**asdict(scope), revision_id=binding["scope"]["revision_id"])
         expected = binding["intent"]
         if (expected["domain_task_id"] != task or expected["idempotency_key"] != row[1]
                 or binding["media"] != media or binding["scope"] != asdict(scope)):

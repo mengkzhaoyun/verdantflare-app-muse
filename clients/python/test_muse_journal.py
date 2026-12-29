@@ -73,6 +73,32 @@ class ProjectJournalTest(unittest.TestCase):
     def prepare(self):
         return self.host.prepare(self.store, media="image", expected=self.expected, **self.scope_args)
 
+    def test_image_lookup_resolves_only_the_registered_revision(self):
+        from muse_lookup import TextIntentReader
+        scope = TextScope(self.scope.organization_id, self.scope.user_id, self.scope.project_id)
+        auth = Mock(return_value=True)
+        reader = TextIntentReader(self.host, self.store, scope=scope, media="image",
+                                  account="account", token="i"*32, authorized=auth)
+        query = ["image-v1", *reader.prefix[1:], "task"]
+        raw = json.dumps(query).encode()
+        self.assertEqual(json.loads(reader._read(raw)), [query, self.expected,
+                         ["edit", self.scope.revision_id, self.pin.artifact_id, self.pin.sha256]])
+        for invalid in (query + [self.scope.revision_id], [*reader.prefix, "task"],
+                        [*query[:3], "another", *query[4:]]):
+            with self.assertRaises(ValueError):
+                reader._read(json.dumps(invalid).encode())
+        other = replace(scope, project_id="another")
+        with self.assertRaises(ProjectMismatch):
+            self.host.load(self.store, media="image", scope=other, account="account",
+                           task="task", resolve_image=True)
+        auth.side_effect = [True, False]
+        with self.assertRaises(ValueError):
+            reader._read(raw)
+        auth.side_effect = None
+        self.record.request_params["project_input"]["scope"]["revision_id"] = str(UUID(int=8))
+        with self.assertRaises(ProjectMismatch):
+            reader._read(raw)
+
     def test_private_project_input(self):
         from muse_lookup import TextInputReader
         from muse_project import project_pins

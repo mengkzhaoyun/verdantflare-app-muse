@@ -82,3 +82,55 @@ func TestTextLookupIsolation(t *testing.T) {
 		})
 	}
 }
+
+func TestProjectImageLookup(t *testing.T) {
+	sc := core.Scope{Org: "org", User: "owner", Project: "project"}
+	actor := Principal{sc, core.Image}
+	key := strings.Repeat("i", 32)
+	revision := "00000000-0000-4000-8000-000000000001"
+	base := "vfa1_00000000-0000-7000-8000-000000000001"
+	ref := "vfa1_00000000-0000-7000-8000-000000000002"
+	digest := strings.Repeat("b", 64)
+	for _, tc := range []struct {
+		name, op string
+		pins     []string
+		ok       bool
+	}{
+		{"edit with reference", "edit", []string{"edit", revision, base, digest, ref, digest}, true},
+		{"missing base", "edit", []string{}, false},
+		{"no references", "generate", []string{"reference", revision}, false},
+		{"wrong operation", "generate", []string{"edit", revision, base, digest}, false},
+		{"wrong revision", "edit", []string{"edit", "latest", base, digest}, false},
+		{"truncated", "edit", []string{"edit", revision, base, digest, ref}, false},
+		{"wrong digest", "generate", []string{"reference", revision, ref, "bad"}, false},
+		{"wrong version", "edit", []string{"edit", revision, "bad", digest}, false},
+		{"null", "generate", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var echo []string
+				if r.Header.Get("Authorization") != "Bearer "+key || json.NewDecoder(r.Body).Decode(&echo) != nil || len(echo) != 7 || echo[0] != "image-v1" || echo[3] != sc.Project {
+					t.Error("unexpected identity")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode([]any{echo, intent{1, "task", "key", "account", "muse-image-2", tc.op, digest}, tc.pins})
+			}))
+			defer srv.Close()
+			lookup, err := NewProjectImageLookup(sc, "account", TextReaderBinding{srv.URL, key})
+			must(t, err)
+			for _, p := range []Principal{{sc, core.Video}, {core.Scope{Org: sc.Org, User: sc.User, Project: "other"}, core.Image}} {
+				if _, e := lookup(t.Context(), p, "task"); e != core.ErrAccess {
+					t.Fatal("incorrect principal")
+				}
+			}
+			got, e := lookup(t.Context(), actor, "task")
+			if (e == nil) != tc.ok {
+				t.Fatalf("unexpected result: %v", e)
+			}
+			if tc.ok && (got.Artifact != base || len(got.References) != 1 || got.References[0].Artifact != ref) {
+				t.Fatal("wrong attachment roles")
+			}
+		})
+	}
+}

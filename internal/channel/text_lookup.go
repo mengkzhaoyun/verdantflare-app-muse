@@ -30,16 +30,22 @@ var lookupDigest = regexp.MustCompile("^[a-f0-9]{64}$")
 // NewTextLookup supplies DesktopHost.Lookup. No credential or endpoint is
 // selected by the prompt, task record or caller. A single domain may be enabled.
 func NewTextLookup(sc core.Scope, account string, bindings map[core.Media]TextReaderBinding) (func(context.Context, Principal, string) (ProjectTask, error), error) {
-	return newLookup(sc, account, bindings, false)
+	return newLookup(sc, account, bindings, false, false)
 }
 
 // NewSubmissionLookup preserves the fixed Image output for Video admission.
 // Text-only recovery still uses NewTextLookup and cannot receive frame tasks.
 func NewSubmissionLookup(sc core.Scope, account string, bindings map[core.Media]TextReaderBinding) (func(context.Context, Principal, string) (ProjectTask, error), error) {
-	return newLookup(sc, account, bindings, true)
+	return newLookup(sc, account, bindings, true, false)
 }
 
-func newLookup(sc core.Scope, account string, bindings map[core.Media]TextReaderBinding, frames bool) (func(context.Context, Principal, string) (ProjectTask, error), error) {
+// NewProjectImageLookup opts the installation into Image text and import
+// admission. The revision comes only from the authorized Image journal.
+func NewProjectImageLookup(sc core.Scope, account string, b TextReaderBinding) (func(context.Context, Principal, string) (ProjectTask, error), error) {
+	return newLookup(sc, account, map[core.Media]TextReaderBinding{core.Image: b}, false, true)
+}
+
+func newLookup(sc core.Scope, account string, bindings map[core.Media]TextReaderBinding, frames, projects bool) (func(context.Context, Principal, string) (ProjectTask, error), error) {
 	for _, v := range []string{sc.Org, sc.User, sc.Project, account} {
 		if !lookupID.MatchString(v) {
 			return nil, core.ErrInvalid
@@ -72,6 +78,10 @@ func newLookup(sc core.Scope, account string, bindings map[core.Media]TextReader
 		}
 		fields := []string{"text-v1", sc.Org, sc.User, sc.Project, string(p.Media), account, id}
 		width := 2
+		if projects {
+			fields[0] = "image-v1"
+			width = 3
+		}
 		if frames && p.Media == core.Video {
 			fields[0] = "video-v1"
 			width = 3
@@ -81,14 +91,20 @@ func newLookup(sc core.Scope, account string, bindings map[core.Media]TextReader
 			return task, err
 		}
 		in, err := decode(bytes.NewReader(pair[1]))
-		if err != nil || in.Task != id || in.Account != account || in.Operation != "generate" || in.Model != "muse-"+string(p.Media)+"-2" || !lookupID.MatchString(in.Key) || !lookupDigest.MatchString(in.Digest) {
+		if err != nil || in.Task != id || in.Account != account || (in.Operation != "generate" && !(projects && in.Operation == "edit")) || in.Model != "muse-"+string(p.Media)+"-2" || !lookupID.MatchString(in.Key) || !lookupDigest.MatchString(in.Digest) {
 			return task, core.ErrConflict
 		}
 		task.Scope.Org, task.Scope.User, task.Scope.Project = sc.Org, sc.User, sc.Project
 		task.Media, task.Kind, task.Purpose, task.Intent = p.Media, "text", "generate", in
 		if width == 3 {
 			var values []string
-			if json.Unmarshal(pair[2], &values) != nil || values == nil || (len(values) != 0 && len(values) != 4) {
+			if json.Unmarshal(pair[2], &values) != nil || values == nil {
+				return ProjectTask{}, core.ErrInvalid
+			}
+			if projects {
+				return projectImageTask(task, values)
+			}
+			if len(values) != 0 && len(values) != 4 {
 				return ProjectTask{}, core.ErrInvalid
 			}
 			if len(values) == 4 {
@@ -102,6 +118,35 @@ func newLookup(sc core.Scope, account string, bindings map[core.Media]TextReader
 		}
 		return task, nil
 	}, nil
+}
+
+func projectImageTask(task ProjectTask, values []string) (ProjectTask, error) {
+	operation := task.Intent.Operation
+	if len(values) == 0 && operation == "generate" {
+		return task, nil
+	}
+	if len(values) < 4 || len(values)%2 != 0 {
+		return ProjectTask{}, core.ErrInvalid
+	}
+	task.Kind, task.Purpose, task.Scope.Revision = "user_import", values[0], values[1]
+	values = values[2:]
+	switch {
+	case task.Purpose == "edit" && operation == "edit":
+		task.Artifact, task.SHA256 = values[0], values[1]
+		values = values[2:]
+	case task.Purpose == "reference" && operation == "generate":
+	default:
+		return ProjectTask{}, core.ErrConflict
+	}
+	for len(values) > 0 {
+		task.References = append(task.References, core.Reference{Artifact: values[0], SHA256: values[1]})
+		values = values[2:]
+	}
+	pin := core.ProjectInput{Revision: task.Scope.Revision, Artifact: task.Artifact, SHA256: task.SHA256, References: task.References}
+	if !pin.ValidImageInput(operation) {
+		return ProjectTask{}, core.ErrInvalid
+	}
+	return task, nil
 }
 
 func validReader(media core.Media, b TextReaderBinding) bool {

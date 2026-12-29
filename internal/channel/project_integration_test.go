@@ -1,6 +1,7 @@
 package channel
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/verdantflarehub/verdantflare-app-muse/internal/core"
@@ -66,8 +68,44 @@ func runProjectLoopback(t *testing.T, mode string) {
 		}
 		must(t, h.Store.SetGrant(ctx, scope.Org, "project-account", m, true))
 	}
+	cmd := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "testdata/project.py")
+	stdin, err := cmd.StdinPipe()
+	must(t, err)
+	stdout, err := cmd.StdoutPipe()
+	must(t, err)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	must(t, cmd.Start())
+	defer func() {
+		stdin.Close()
+		if err := cmd.Wait(); err != nil {
+			t.Errorf("Image reader: %v %s", err, stderr.String())
+		}
+	}()
+	must(t, json.NewEncoder(stdin).Encode(map[string]any{"phase": "serve-image", "root": root, "work": work, "tasks": tasks}))
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	must(t, err)
+	binding := TextReaderBinding{strings.TrimSpace(line), strings.Repeat("i", 32)}
+	lookup, err := NewProjectImageLookup(scope, "project-account", binding)
+	must(t, err)
+	actor := Principal{scope, core.Image}
+	got, err := lookup(ctx, actor, tasks[core.Image])
+	must(t, err)
+	if !reflect.DeepEqual(got, records[core.Image]) {
+		t.Fatal("Image projection changed original intent or import order")
+	}
+	if mode != "text" {
+		legacy, e := NewTextLookup(scope, "project-account", map[core.Media]TextReaderBinding{core.Image: binding})
+		must(t, e)
+		if _, e = legacy(ctx, actor, tasks[core.Image]); e == nil {
+			t.Fatal("import accepted as text")
+		}
+	}
 	h.Admit = allow
-	h.ResolveInput = DomainResolver(func(_ context.Context, p Principal, id string) (ProjectTask, error) {
+	h.ResolveInput = DomainResolver(func(c context.Context, p Principal, id string) (ProjectTask, error) {
+		if p.Media == core.Image {
+			return lookup(c, p, id)
+		}
 		task := records[p.Media]
 		if p.Scope != scope || id != task.Intent.Task {
 			return ProjectTask{}, core.ErrMissing
@@ -84,7 +122,6 @@ func runProjectLoopback(t *testing.T, mode string) {
 	ids := serve("submit")
 	records = nil
 	must(t, h.Store.Close())
-	var err error
 	h.Store, err = core.Open(ctx, db)
 	must(t, err)
 	defer h.Store.Close()

@@ -7,7 +7,7 @@ from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urlparse
 
-cfg = json.load(sys.stdin)
+cfg = json.loads(sys.stdin.readline())
 if os.getenv("MUSE_TEST_DEPS"):
     site.addsitedir(os.environ["MUSE_TEST_DEPS"])
 root = Path(cfg["root"])
@@ -240,7 +240,41 @@ def check(domain):
         return receipt["call_id"]
 
 
-if cfg["phase"].startswith("frame-"):
+if cfg["phase"] == "serve-image":
+    import socket
+    import threading
+    import time
+    import uvicorn
+    from muse_installation import _ImageReader
+    from muse_journal import IntentReader
+    from muse_lookup import TextIntentReader
+
+    sc = project_scope()
+    owner = TextScope(sc.organization_id, sc.user_id, sc.project_id)
+    def authorized(scope, media, account, task):
+        return (scope, media, account, task) == (owner, "image", "project-account", cfg["tasks"]["image"])
+
+    reader = TextIntentReader(IntentReader(work / "host.db"), _ImageReader(work / "image.db"),
+                              scope=owner, media="image", account="project-account",
+                              token="i"*32, authorized=authorized)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        server = uvicorn.Server(uvicorn.Config(reader, access_log=False, lifespan="off",
+                                               log_level="error", ws="none"))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 5
+            while not server.started and thread.is_alive() and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert server.started
+            print("http://127.0.0.1:" + str(sock.getsockname()[1]), flush=True)
+            sys.stdin.readline()
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+elif cfg["phase"].startswith("frame-"):
     from frame import handoff
     print(json.dumps(handoff(cfg, work, project_scope(), images, videos, video, DropReply)))
 elif cfg["phase"].startswith(("image-", "video-")):
