@@ -301,11 +301,32 @@ func (s *Store) ByKey(ctx context.Context, sc Scope, key string) (Call, error) {
 }
 
 func (s *Store) Enqueue(ctx context.Context, r Request) (Call, error) {
+	return s.enqueue(ctx, r, 0)
+}
+
+// EnqueueAtEpoch binds admission to the grant observed before host lookups.
+func (s *Store) EnqueueAtEpoch(ctx context.Context, r Request, expected int64) (Call, error) {
+	if expected <= 0 {
+		return Call{}, ErrAccess
+	}
+	return s.enqueue(ctx, r, expected)
+}
+
+func (s *Store) enqueue(ctx context.Context, r Request, expected int64) (Call, error) {
 	if err := r.check(); err != nil {
 		return Call{}, err
 	}
 	var c Call
 	err := s.write(ctx, func(tx *sql.Tx) error {
+		if expected != 0 {
+			current, err := epoch(tx, r.Org, r.Account, r.Media)
+			if err != nil {
+				return err
+			}
+			if current != expected {
+				return ErrAccess
+			}
+		}
 		old, e := lookup(ctx, tx, r.Scope, "idem", r.Key)
 		if e == nil {
 			if old.fingerprint != r.fingerprint() {

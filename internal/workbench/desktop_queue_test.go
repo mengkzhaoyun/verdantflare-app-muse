@@ -79,10 +79,20 @@ func TestManagedDesktopQueue(t *testing.T) {
 				check(t, e)
 			}
 			enabled, opens := false, 0
-			stopOnOpen := false
+			stopOnOpen, changeGrant := false, false
 			var rejected bytes.Buffer
 			var process *exec.Cmd
+			declaration := channel.DesktopDeclaration{ID: "test." + string(media), Media: media, Model: model, Operation: string(media) + ".generate", State: "enabled"}
+			registration := channel.DesktopRegistration{Channel: "muse", LeaseValid: true, Capabilities: []channel.DesktopDeclaration{declaration}}
 			host := channel.DesktopHost{
+				Registration: func(channel.Principal) channel.DesktopRegistration {
+					if changeGrant {
+						changeGrant = false
+						check(t, db.SetGrant(ctx, sc.Org, account, media, false))
+						check(t, db.SetGrant(ctx, sc.Org, account, media, true))
+					}
+					return registration
+				},
 				Account: account,
 				Allowed: func(p channel.Principal, m, op string) bool {
 					return enabled && p.Media == media && m == model && op == string(media)+".generate"
@@ -148,14 +158,74 @@ func TestManagedDesktopQueue(t *testing.T) {
 				return rr.Body.String()
 			}
 			quote := []byte(fmt.Sprintf(`{"action":"quote","operation":"%s.generate","model_id":"%s","spec":{},"count":1}`, media, model))
+			directory := func(want string) {
+				t.Helper()
+				raw := request("GET", "/v1/capabilities", token, nil, 200)
+				var doc struct{ Capabilities []channel.DesktopEntry }
+				check(t, json.Unmarshal([]byte(raw), &doc))
+				if doc.Capabilities == nil {
+					t.Fatal("null catalog")
+				}
+				if want == "" {
+					if len(doc.Capabilities) != 0 {
+						t.Fatal("unexpected catalog entry")
+					}
+					return
+				}
+				if len(doc.Capabilities) != 1 || doc.Capabilities[0].Model != model || doc.Capabilities[0].State != want {
+					t.Fatal("wrong catalog state")
+				}
+			}
+			request("GET", "/v1/capabilities", budget, nil, 403)
+			directory("")
 			request("POST", "/v1/calls", budget, body, 403)
 			request("POST", "/v1/calls", token, body, 503)
 			enabled = true
 			request("POST", "/v1/calls", token, body, 403)
 			request("POST", "/v1/budget", budget, quote, 422)
 			check(t, db.SetGrant(ctx, sc.Org, account, media, true))
+			directory("catalog_only")
+			if os.Getenv("MUSE_DOMAIN_CHECKOUT") != "" {
+				server := httptest.NewServer(api)
+				defer server.Close()
+				input, e := json.Marshal(map[string]string{"media": string(media), "origin": server.URL, "token": token})
+				check(t, e)
+				cmd := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "testdata/desktop_catalog.py")
+				cmd.Stdin = bytes.NewReader(input)
+				cmd.Stderr = os.Stderr
+				check(t, cmd.Run())
+			}
+			registration.LeaseValid = false
+			directory("")
+			request("POST", "/v1/budget", budget, quote, 422)
+			request("POST", "/v1/calls", token, body, 503)
+			registration.LeaseValid = true
+			for _, state := range []string{"disabled", "catalog_only"} {
+				registration.Capabilities[0].State = state
+				directory(state)
+				request("POST", "/v1/budget", budget, quote, 422)
+				request("POST", "/v1/calls", token, body, 503)
+			}
+			registration.Capabilities[0] = declaration
+			registration.Capabilities[0].Model = "muse-video-2-ext"
+			directory("")
+			registration.Capabilities = []channel.DesktopDeclaration{declaration, declaration}
+			directory("")
+			registration.Capabilities = []channel.DesktopDeclaration{declaration}
+			changeGrant = true
+			directory("")
+			changeGrant = true
+			request("POST", "/v1/budget", budget, quote, 422)
+			directory("catalog_only")
 			if !strings.Contains(request("POST", "/v1/budget", budget, quote, 200), `"status":"unknown"`) {
 				t.Fatal("incorrectly priced")
+			}
+			changeGrant = true
+			request("POST", "/v1/calls", token, body, 403)
+			pending, e := db.Pending(ctx, sc)
+			check(t, e)
+			if len(pending) != 0 {
+				t.Fatal("stale admission created an order")
 			}
 			queued := request("POST", "/v1/calls", token, body, 200)
 			if !strings.Contains(queued, `"state":"queued"`) || queued != request("POST", "/v1/calls", token, body, 200) {
@@ -190,6 +260,7 @@ func TestManagedDesktopQueue(t *testing.T) {
 				t.Fatal("unexpected open", err)
 			}
 			check(t, db.SetGrant(ctx, sc.Org, account, media, false))
+			directory("")
 			request("POST", "/v1/calls", token, body, 403)
 			request("POST", "/v1/budget", budget, quote, 422)
 			check(t, db.SetGrant(ctx, sc.Org, account, media, true))

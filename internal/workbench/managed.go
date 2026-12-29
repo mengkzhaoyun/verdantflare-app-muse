@@ -90,14 +90,19 @@ func ManagedWithDesktop(db *core.Store, sc core.Scope, c Credentials, imageBudge
 	})
 	mux.HandleFunc("GET /v1/capabilities", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "private, no-store")
-		if _, err := handler.Authenticate(r); err != nil {
+		p, err := handler.Authenticate(r)
+		if err != nil {
 			http.Error(w, "forbidden", 403)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		// A closed catalog is still a valid directory for both MCP clients.
+		entries, err := queue.Directory(r.Context(), p)
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"schema_version": 1, "channel_id": "muse", "version": studioVersion, "capabilities": []any{},
+			"schema_version": 1, "channel_id": "muse", "version": studioVersion, "channel_name": "Muse", "state": "available", "capabilities": entries,
 		})
 	})
 	mux.Handle("/", orders)

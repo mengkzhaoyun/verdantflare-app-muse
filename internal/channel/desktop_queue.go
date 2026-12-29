@@ -12,11 +12,12 @@ import (
 // reports independently verified operations. Open must only prepare the private
 // browser stream and original import bytes. It may not click or claim a call.
 type DesktopHost struct {
-	Account string
-	Allowed func(Principal, string, string) bool
-	Lookup  func(context.Context, Principal, string) (ProjectTask, error)
-	Frame   func(context.Context, core.Scope, string, RegisteredFrame) (core.ImageSource, error)
-	Open    func(context.Context, core.Request) (io.ReadWriteCloser, []byte, []core.ReferenceData, error)
+	Registration func(Principal) DesktopRegistration
+	Account      string
+	Allowed      func(Principal, string, string) bool
+	Lookup       func(context.Context, Principal, string) (ProjectTask, error)
+	Frame        func(context.Context, core.Scope, string, RegisteredFrame) (core.ImageSource, error)
+	Open         func(context.Context, core.Request) (io.ReadWriteCloser, []byte, []core.ReferenceData, error)
 }
 
 type DesktopQueue struct {
@@ -37,14 +38,12 @@ func NewDesktopQueue(ctx context.Context, store *core.Store, scope core.Scope, p
 }
 
 func (q *DesktopQueue) enabled(p Principal, model, op string) bool {
-	if p.Scope != q.scope || model != "muse-"+string(p.Media)+"-2" {
-		return false
+	for _, row := range q.declarations(p) {
+		if row.Model == model && row.Operation == op && row.State == "enabled" {
+			return q.host.Allowed(p, model, op)
+		}
 	}
-	if !(p.Media == core.Image && (op == "image.generate" || op == "image.edit") ||
-		p.Media == core.Video && op == "video.generate") {
-		return false
-	}
-	return q.host.Allowed(p, model, op)
+	return false
 }
 
 func (q *DesktopQueue) admit(p Principal, r core.Request) bool {
@@ -61,14 +60,14 @@ func (q *DesktopQueue) Attach(h *Handler, scope core.Scope) error {
 		return core.ErrInvalid
 	}
 	h.Admit = q.admit
-	h.EnabledModel = q.enabled
+	h.desktop = q
 	resolve := DomainResolver(q.host.Lookup, q.host.Frame)
 	h.ResolveInput = func(ctx context.Context, r core.Request) (*core.ImageSource, *core.ProjectInput, error) {
-		allowed, err := q.store.HasMediaGrant(ctx, r.Scope, r.Media)
+		grant, err := q.store.MediaGrantEpoch(ctx, r.Scope, r.Account, r.Media)
 		if err != nil {
 			return nil, nil, err
 		}
-		if !allowed {
+		if grant == 0 {
 			return nil, nil, core.ErrAccess
 		}
 		return resolve(ctx, r)

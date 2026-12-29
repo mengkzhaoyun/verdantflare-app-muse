@@ -29,6 +29,7 @@ type Handler struct {
 	Authenticate        func(*http.Request) (Principal, error)
 	// EnabledModel reports the host catalog, independently of order admission.
 	EnabledModel func(Principal, string, string) bool
+	desktop      *DesktopQueue
 	// Admit is unset in production until the channel is ready.
 	Admit func(Principal, core.Request) bool
 	// ResolveInput handles mixed-domain hosts. Never combine it with legacy resolvers.
@@ -178,6 +179,14 @@ func (h Handler) create(w http.ResponseWriter, r *http.Request) {
 		failure(w, core.ErrInvalid)
 		return
 	}
+	var grant int64
+	if h.desktop != nil {
+		grant, err = h.Store.MediaGrantEpoch(r.Context(), p.Scope, h.desktop.host.Account, p.Media)
+		if err != nil {
+			failure(w, err)
+			return
+		}
+	}
 	// Existing orders remain queryable when the host closes new admission.
 	if h.Admit == nil || !h.Admit(p, req) {
 		fail(w, 503, "channel_unavailable")
@@ -212,7 +221,12 @@ func (h Handler) create(w http.ResponseWriter, r *http.Request) {
 		failure(w, core.ErrMissing)
 		return
 	}
-	c, err := h.Store.Enqueue(r.Context(), req)
+	var c core.Call
+	if h.desktop != nil {
+		c, err = h.Store.EnqueueAtEpoch(r.Context(), req, grant)
+	} else {
+		c, err = h.Store.Enqueue(r.Context(), req)
+	}
 	if err != nil {
 		failure(w, err)
 		return

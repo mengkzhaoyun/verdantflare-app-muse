@@ -63,12 +63,17 @@ func (h Handler) budget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	model := "muse-" + string(p.Media) + "-2"
-	enabled, err := h.Store.HasMediaGrant(r.Context(), p.Scope, p.Media)
+	var enabled bool
+	if h.desktop != nil {
+		enabled, err = h.desktop.canQuote(r.Context(), p, model, op)
+	} else {
+		enabled, err = h.Store.HasMediaGrant(r.Context(), p.Scope, p.Media)
+		enabled = enabled && h.EnabledModel != nil && h.EnabledModel(p, model, op)
+	}
 	if err != nil {
 		reject("capability_not_supported", "", 503)
 		return
 	}
-	enabled = enabled && h.EnabledModel != nil && h.EnabledModel(p, model, op)
 	if action == "list" {
 		rows := []map[string]any{}
 		if enabled {
