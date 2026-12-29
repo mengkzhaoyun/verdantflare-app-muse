@@ -1,10 +1,13 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from muse_composer import ComposerStopped
-from muse_dispatch import dispatch_stored, render_message
+from muse_composer import ComposerStopped, Trace
+from muse_dispatch import (_save_receipt, _scope_id, collect_stored, dispatch_stored,
+                           render_message, stored_trace)
 
 
 def source(media="image", purpose="generate", **options):
@@ -19,6 +22,64 @@ def source(media="image", purpose="generate", **options):
 
 
 class StoredDispatchTests(unittest.TestCase):
+    def test_private_receipt_restart(self):
+        task = source()
+        message = render_message(task)
+        binding = task.binding()
+        scope = _scope_id(binding["scope"])
+        proof = "a"*64
+        trace = Trace("thread", "00000000-0000-4000-8000-000000000001",
+                      "00000000-0000-4000-8000-000000000002", "call_"+"2"*32)
+        with TemporaryDirectory() as root:
+            owner = SimpleNamespace(scope=scope, root=Path(root))
+            folder = owner.root / scope
+            folder.mkdir()
+            _save_receipt(owner, "image", binding, message, proof, trace)
+            path, = folder.iterdir()
+            saved = path.read_bytes()
+            for secret in (proof, "account", "user", "山湖", "project", "task"):
+                self.assertNotIn(secret.encode(), saved)
+            with self.assertRaises(FileExistsError):
+                _save_receipt(owner, "image", binding, message, proof, trace)
+            self.assertEqual(saved, path.read_bytes())
+            another = SimpleNamespace(scope=scope, root=Path(root))
+            self.assertEqual(stored_trace(another, task, message, proof), trace)
+            for text, token, job in ((message+"x", proof, trace.job), (message, "b"*64, trace.job),
+                                     (message, proof, "call_"+"3"*32)):
+                with self.assertRaisesRegex(ComposerStopped, "receipt_unavailable"):
+                    stored_trace(another, task, text, token, expected_job=job)
+            journal = Mock()
+            journal.load.return_value = task
+            @contextmanager
+            def blocked_session(owner, scope, *, check_account, claim, **kwargs):
+                self.assertTrue(check_account(proof))
+                def send(*args, **kw):
+                    self.assertFalse(claim("image", message, ()))
+                    raise ComposerStopped("not_claimed")
+                yield SimpleNamespace(send_once=send)
+
+            stream = Mock()
+            stream.exchange.return_value = True
+            with patch("muse_dispatch.managed_session", blocked_session):
+                with self.assertRaisesRegex(ComposerStopped, "not_claimed"):
+                    dispatch_stored(another, journal, Mock(), media="image", scope=object(), account="account",
+                                    task_id="task", observe=Mock(), stream=stream)
+            self.assertEqual([call.args[0][1] for call in stream.exchange.call_args_list], ["check", "ready"])
+            with patch("muse_worker.collect_original") as collect:
+                collect_stored(another, journal, Mock(), media="image", scope=object(), account="account",
+                               task_id="task", job=trace.job, proof=proof, check_account=lambda _: True,
+                               in_thread=Mock(), source=Mock(), sink=Mock())
+                kwargs = collect.call_args.kwargs
+                self.assertEqual(kwargs["trace"], trace)
+                self.assertTrue(kwargs["check_account"](proof))
+                binding["intent"]["input_sha256"] = "b"*64
+                with self.assertRaisesRegex(ComposerStopped, "receipt_unavailable"):
+                    stored_trace(another, task, message, proof)
+                binding["intent"]["input_sha256"] = "a"*64
+                path.write_bytes(saved.replace(b"thread", b"other"))
+                with self.assertRaisesRegex(ComposerStopped, "receipt_unavailable"):
+                    kwargs["check_account"](proof)
+
     def test_ordered_references_and_edit(self):
         task = source(purpose="reference", aspect_ratio="4:3")
         task.references = ("a", "b")

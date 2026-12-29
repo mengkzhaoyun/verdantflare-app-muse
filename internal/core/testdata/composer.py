@@ -14,7 +14,7 @@ from muse_desktop import Controller, Viewer
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "clients/python"))
 from muse_task import TextScope, validate_record
 from muse_orders import Orders
-from muse_dispatch import DesktopStream, dispatch_task, dispatch_stored, render_message
+from muse_dispatch import stored_trace, DesktopStream, dispatch_task, dispatch_stored, render_message
 from types import SimpleNamespace
 from hashlib import sha256
 from muse_response import observe_submission
@@ -30,7 +30,7 @@ def run(pw, root, media):
     owner.salt = "00"*32
     with patch.object(owner.viewer, "address", return_value="sample@example.invalid"):
         owner.observe("check", folder)
-        owner.observe("confirm", folder)
+        proof = owner.observe("confirm", folder)
     home = "https://muse.ai/"
     endpoint = home + "__offline__"
     payload = {"message": "test prompt", "media": media}
@@ -76,6 +76,10 @@ def run(pw, root, media):
             dispatch_stored(owner, journal, store, media=media, scope=scope_obj, account=account,
                             task_id=sys.argv[4], observe=observe, stream=DesktopStream(sys.stdin, sys.stdout))
         assert len(requests) == 1 and owner.worker_cancel is None
+        restarted = Controller(root, Viewer(), lambda: True)
+        restarted.handle("status", {"scope": scope})
+        saved_task = journal.load(store, media=media, scope=scope_obj, account=account, task=sys.argv[4])
+        assert stored_trace(restarted, saved_task, render_message(saved_task), proof, expected_job=job) == trace
         # A later cancellation must block fresh submission without hiding history.
         from muse_project import ProjectMismatch
         task_id = sys.argv[4]

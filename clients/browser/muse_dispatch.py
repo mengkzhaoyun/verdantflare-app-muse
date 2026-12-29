@@ -1,10 +1,102 @@
 """Single private handoff from a locked domain task to the desktop ledger."""
 from hashlib import sha256
 import json
+import hmac
+import os
+from tempfile import NamedTemporaryFile
 import re
 
-from muse_composer import AcceptanceUnknown, ComposerStopped, verify_previews
+from muse_composer import AcceptanceUnknown, ComposerStopped, Trace, verify_previews
 from muse_worker import managed_session
+
+
+def _scope_id(scope):
+    parts = [scope[k] for k in ("organization_id", "user_id", "project_id")]
+    return sha256(json.dumps(parts, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+
+def _receipt_file(owner, media, binding):
+    scope = _scope_id(binding["scope"])
+    if scope != owner.scope or media not in ("image", "video"):
+        raise ComposerStopped("scope_changed")
+    folder = owner.root / scope
+    if folder.is_symlink() or not folder.is_dir():
+        raise ComposerStopped("binding_required")
+    key = binding["intent"]["idempotency_key"]
+    name = sha256(json.dumps([media, key], separators=(",", ":")).encode()).hexdigest()
+    return folder / ("receipt-" + name + ".json")
+
+
+def _receipt_bytes(media, binding, message, proof, trace):
+    if (not isinstance(proof, str) or not re.fullmatch("[a-f0-9]{64}", proof)
+            or not isinstance(trace, Trace) or not trace.matches(media)):
+        raise ComposerStopped("invalid_receipt")
+    fields = [trace.thread, trace.message, trace.execution, trace.job]
+    material = json.dumps(["muse-browser-receipt-v1", media, binding, message, fields],
+                          sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    tag = hmac.digest(bytes.fromhex(proof), material, "sha256").hex()
+    return json.dumps([*fields, tag], separators=(",", ":")).encode("ascii")
+
+
+def _save_receipt(owner, media, binding, message, proof, trace):
+    """Publish once before acknowledging the sender. No prompt or identity on disk."""
+    path = _receipt_file(owner, media, binding)
+    payload = _receipt_bytes(media, binding, message, proof, trace)
+    temp = NamedTemporaryFile(dir=path.parent, prefix=".receipt-", delete=False)
+    try:
+        with temp as out:
+            out.write(payload)
+            out.flush()
+            os.fsync(out.fileno())
+        os.link(temp.name, path)
+    finally:
+        os.unlink(temp.name)
+
+
+def stored_trace(owner, task, message, proof, *, expected_job=None):
+    """Read the sender's locator. Only the independent ledger can accept it."""
+    try:
+        binding = task.binding()
+        path = _receipt_file(owner, task.media, binding)
+        if path.is_symlink() or not path.is_file():
+            raise ValueError
+        with path.open("rb") as stream:
+            data = stream.read(2049)
+        if len(data) > 2048:
+            raise ValueError
+        thread, msg, execution, job, _ = json.loads(data)
+        trace = Trace(thread, msg, execution, job)
+        expected = _receipt_bytes(task.media, binding, message, proof, trace)
+        if (not hmac.compare_digest(data, expected)
+                or (expected_job is not None and job != expected_job)):
+            raise ValueError
+        return trace
+    except Exception:
+        raise ComposerStopped("receipt_unavailable") from None
+
+
+def collect_stored(owner, journal, store, *, media, scope, account, task_id, job, proof,
+                   check_account, in_thread, source, sink, expected_digest=None):
+    """Resolve a trusted host's accepted job without a browser search or new send."""
+    from muse_worker import collect_original
+
+    def load():
+        return journal.load(store, media=media, scope=scope, account=account, task=task_id)
+
+    if not job or check_account(proof) is not True:
+        raise ComposerStopped("original_access_changed")
+    task = load()
+    binding = task.binding()
+    message = render_message(task)
+    trace = stored_trace(owner, task, message, proof, expected_job=job)
+
+    def current(value):
+        return (value == proof and check_account(value) is True and load().binding() == binding
+                and stored_trace(owner, task, message, value, expected_job=job) == trace)
+
+    collect_original(owner, _scope_id(binding["scope"]), media=media, trace=trace, text=message,
+                     check_account=current, in_thread=in_thread, source=source, sink=sink,
+                     expected_digest=expected_digest)
 
 
 class DesktopStream:
@@ -87,7 +179,7 @@ def dispatch_task(owner, task, *, reload_task, render, observe, stream,
     binding = task.binding()
     intent, scope = binding["intent"], binding["scope"]
     identity = [scope["organization_id"], scope["user_id"], scope["project_id"]]
-    scope_id = sha256(json.dumps(identity, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+    scope_id = _scope_id(scope)
     files = tuple(attachments)
     expected = []
     if task.frame:
@@ -124,10 +216,15 @@ def dispatch_task(owner, task, *, reload_task, render, observe, stream,
         return stream.exchange([proof, "check"])
 
     def claim(media, text, items):
-        return (media == task.media and text == message and items == files
+        # A previous sender may have lost the ledger acknowledgement.
+        # A matching key can only be inspected, never clicked again.
+        path = _receipt_file(owner, task.media, binding)
+        return (not path.is_symlink() and not path.exists()
+                and media == task.media and text == message and items == files
                 and stream.exchange([proof, "claim", digest, *expected]) is True)
 
     def pin(trace):
+        _save_receipt(owner, task.media, binding, message, proof, trace)
         return stream.exchange([proof, "pin", trace.thread, trace.message, trace.execution, trace.job])
 
     with managed_session(owner, scope_id, media=task.media, claim=claim, pin=pin,
