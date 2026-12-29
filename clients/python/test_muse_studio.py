@@ -166,6 +166,25 @@ class StudioReaderTest(unittest.TestCase):
                 self.reader(url)
         self.assertFalse(self.log)
 
+    def test_image_admission_resolves_only_unique_fixed_members(self):
+        args = dict(parameters=dict(engine="muse", model="muse-image-2", project_id=self.scope.project_id),
+                    source=None, references=[self.pin.artifact_id], reference_limit=1)
+        with self.reader() as reader:
+            for fault in (dict(reference_limit=None), dict(reference_limit=0),
+                          dict(references=["latest"]), dict(references=[])):
+                with self.assertRaises(ProjectMismatch):
+                    reader.image_parameters(**{**args, **fault})
+            self.assertFalse(self.log)
+            params = reader.image_parameters(**args)
+            self.assertEqual(params["reference_artifact_ids"], args["references"])
+            self.assertEqual(params["project_input"]["references"][0]["path"], self.pin.path)
+            files = reader._revision_files()
+            for invalid in ([], files*2, [dict(files[0], role="video")]):
+                reader._revision_files = Mock(return_value=invalid)
+                with self.assertRaises(ProjectMismatch):
+                    reader.image_parameters(**args)
+            self.assertEqual(self.log.count("GET"), 1)
+
     def test_project_order_recovery(self):
         for media, operation, field, purpose in (("image", "edit", "engine", "edit"),
                                                 ("video", "generate", "route", "first_frame")):

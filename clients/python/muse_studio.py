@@ -149,7 +149,7 @@ class StudioProjectReader:
                 pass
         return pins
 
-    def _version_index(self):
+    def _revision_files(self):
         scope = self._scope
         result = self._call("project.open", dict(project_id=scope.project_id,
                             revision_id=scope.revision_id, require_write=True))
@@ -159,7 +159,11 @@ class StudioProjectReader:
                 or manifest.get("project_id") != scope.project_id or not isinstance(manifest.get("files"), list)
                 or {"kind": "ownership", "role": "owner"} not in (result.get("access_sources") or [])):
             raise ProjectMismatch("wrong_project_scope")
-        rows = [f for f in manifest["files"] if isinstance(f, dict) and f.get("path") == "media/versions.json"]
+        return manifest["files"]
+
+    def _version_index(self):
+        scope = self._scope
+        rows = [f for f in self._revision_files() if isinstance(f, dict) and f.get("path") == "media/versions.json"]
         if len(rows) != 1 or rows[0].get("role") != "reference":
             raise ProjectMismatch("missing_version_index")
         ref = rows[0].get("content_ref")
@@ -188,6 +192,37 @@ class StudioProjectReader:
             return json.loads(raw, object_pairs_hook=_unique)
         except (ValueError, RecursionError):
             raise ProjectMismatch("invalid_version_index") from None
+
+    def image_parameters(self, parameters, *, source, references, reference_limit):
+        """Resolve public fixed IDs only against the installation's pinned revision."""
+        if not isinstance(references, list) or (references and (
+                type(reference_limit) is not int or len(references) > reference_limit)):
+            raise ProjectMismatch("reference_limit_unverified_or_exceeded")
+        ids = ([source] if source is not None else []) + references
+        if not ids or any(not isinstance(v, str) or not re.fullmatch(
+                r"vfa1_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", v)
+                for v in ids):
+            raise ProjectMismatch("invalid_fixed_id")
+        sc = self.scope
+        files = self._revision_files()
+        pins = []
+        for fixed in ids:
+            matches = [row for row in files if isinstance(row, dict)
+                       and row.get("role") == "image" and isinstance(row.get("content_ref"), dict)
+                       and row["content_ref"].get("version_id") == fixed[5:]]
+            if len(matches) != 1:
+                raise ProjectMismatch("ambiguous_project_version")
+            info = self._call("artifact.lookup", dict(project_id=sc.project_id, artifact_id=fixed))
+            if info.get("status") != "hit" or info.get("artifact_id") != fixed:
+                raise ProjectMismatch("wrong_input_version")
+            pin = PinnedMedia(matches[0].get("path"), fixed, info.get("sha256"), info.get("size"), info.get("mime"))
+            validate_project_media(sc, pin, purpose="reference")
+            if pin.size > 256 << 20:
+                raise ProjectMismatch("invalid_length")
+            pins.append(pin)
+        base = pins.pop(0) if source is not None else None
+        return self.order_parameters(base, media="image", operation="edit" if base else "generate",
+                                     parameters=parameters, references=pins, reference_limit=reference_limit)
 
     def order_parameters(self, pin: PinnedMedia | None, *, media, operation, parameters,
                          references=(), reference_limit=None):

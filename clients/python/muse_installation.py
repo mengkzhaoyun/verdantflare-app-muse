@@ -2,6 +2,7 @@
 from contextlib import closing, contextmanager
 import os
 import json
+import re
 from pathlib import Path
 import sqlite3
 import ssl
@@ -26,7 +27,7 @@ def _config(media, role):
     credentials = [domain + "_PROJECT_SERVICE_TOKEN", "MUSE_MANAGEMENT_TOKEN"]
     for other in ("IMAGE", "VIDEO"):
         credentials.extend("MUSE_" + other + "_" + name
-                           for name in ("TOKEN", "LOOKUP_TOKEN", "BUDGET_TOKEN", "INPUT_TOKEN", "FRAME_TOKEN", "COLLECT_TOKEN", "ORIGINAL_TOKEN", "STUDIO_TOKEN"))
+                           for name in ("TOKEN", "LOOKUP_TOKEN", "BUDGET_TOKEN", "INPUT_TOKEN", "FRAME_TOKEN", "COLLECT_TOKEN", "ORIGINAL_TOKEN", "STUDIO_TOKEN", "IMPORT_TOKEN"))
     if (not token or any(token == env.get(k) for k in credentials if k != key)
             or not env.get(domain + "_PROJECT_SERVICE_TOKEN")
             or not env.get(domain + "_PROJECT_SERVICE_URL")):
@@ -38,7 +39,7 @@ def _config(media, role):
     return path, scope, Orders._id(env.get("MUSE_ACCOUNT")), token
 
 
-def text_host(media, *, allowed, select_frame=None):
+def text_host(media, *, allowed, select_frame=None, project_reader=None, reference_limit=None):
     """The MCP supplies its own execution decision. No decision comes from the environment."""
     path, scope, account, token = _config(media, "TOKEN")
     origin = os.environ.get("MUSE_ORIGIN")
@@ -46,7 +47,8 @@ def text_host(media, *, allowed, select_frame=None):
     if not callable(allowed):
         raise ValueError("invalid_muse_policy")
     return ManagedTextHost(ProjectJournal(path), origin=origin, media=media,
-                           token=token, scope=scope, account=account, allowed=allowed, select_frame=select_frame)
+                           token=token, scope=scope, account=account, allowed=allowed, select_frame=select_frame,
+                           project_reader=project_reader, reference_limit=reference_limit)
 
 
 @contextmanager
@@ -82,7 +84,29 @@ def creation_session(mcp, media, reserved=()):
             return False
 
     active = False
-    host = text_host(media, allowed=allowed, select_frame=select)
+    project_reader = limit = None
+    if media == "image" and os.getenv("MUSE_IMAGE_PROJECT_REVISION"):
+        from muse_project import ProjectScope
+        from muse_studio import StudioProjectReader
+        _, _, _, credential = _config("image", "IMPORT_TOKEN")
+        if credential in reserved or not callable(getattr(policy, "image_request", None)):
+            raise ValueError("invalid_import_binding")
+        endpoint = os.environ["MUSE_IMAGE_STUDIO_ENDPOINT"]
+        fixed = ProjectScope(scope.organization_id, scope.user_id, scope.project_id,
+                             os.environ["MUSE_IMAGE_PROJECT_REVISION"])
+        raw = os.getenv("MUSE_IMAGE_REFERENCE_LIMIT", "")
+        if raw:
+            if not re.fullmatch(r"[1-9][0-9]?", raw) or int(raw) > 32:
+                raise ValueError("invalid_reference_limit")
+            limit = int(raw)
+
+        def project_reader(arguments):
+            if not current() or policy.image_request(scope, arguments) is not True:
+                raise ValueError("invalid_image_request")
+            return StudioProjectReader(endpoint, credential, fixed)
+
+    host = text_host(media, allowed=allowed, select_frame=select,
+                     project_reader=project_reader, reference_limit=limit)
     mcp.muse_host = host
     active = True
     try:

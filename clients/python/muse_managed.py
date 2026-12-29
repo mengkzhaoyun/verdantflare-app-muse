@@ -90,7 +90,7 @@ def dispatch_managed(journal, store, *, origin, token, media, scope, account, ta
 class ManagedTextHost:
     """One installation binding. Only the MCP process can supply the policy."""
 
-    def __init__(self, journal, *, scope, media, origin, token, account, allowed, select_frame=None):
+    def __init__(self, journal, *, scope, media, origin, token, account, allowed, select_frame=None, project_reader=None, reference_limit=None):
         from muse_task import TextScope
         if not isinstance(scope, TextScope) or media not in ("image", "video"):
             raise ProjectMismatch("invalid_muse_binding")
@@ -100,17 +100,22 @@ class ManagedTextHost:
         self.scope, self.media, self.account = scope, media, Orders._id(account)
         if select_frame is not None and (media != "video" or not callable(select_frame)):
             raise ProjectMismatch("invalid_frame_reader")
+        if project_reader is not None and (media != "image" or not callable(project_reader)):
+            raise ProjectMismatch("invalid_project_reader")
+        self.project_reader, self.reference_limit = project_reader, reference_limit
         self.select_frame = select_frame
         self.journal, self.allowed = journal, allowed
         self.origin, self.token = origin, token
 
     def create(self, media, arguments, store, authorize):
-        """Admit text or one explicitly selected and independently verified Image output."""
+        """Admit text, fixed project images or one verified first frame."""
         from contextlib import nullcontext
         scope = self.scope
         image = media == "image"
         selector = "engine" if image else "route"
         fields = {"project_id", "prompt", "model", selector, "idempotency_key", "aspect_ratio"}
+        if image and self.project_reader:
+            fields.update(("source_artifact_id", "reference_artifact_ids", "reference_images"))
         if not image:
             fields.add("duration_seconds")
             if self.select_frame:
@@ -138,6 +143,40 @@ class ManagedTextHost:
             actor = authorize(scope.project_id)
             return isinstance(actor, dict) and all(actor.get(k) == v for k, v in owner.items())
 
+        operation = "generate"
+        if image and {"source_artifact_id", "reference_artifact_ids", "reference_images"} & params.keys():
+            from muse_project import ProjectScope
+            if "reference_images" in params and "reference_artifact_ids" in params:
+                raise ProjectMismatch("ambiguous_project_input")
+            if "source_artifact_id" in params:
+                operation = "edit"
+                if not params["source_artifact_id"]:
+                    raise ProjectMismatch("missing_edit_source")
+            source = params.pop("source_artifact_id", None)
+            refs = params.pop("reference_images" if "reference_images" in params else "reference_artifact_ids", [])
+            if (not isinstance(refs, list) or not (refs or source) or len(refs) > 32
+                    or not owner_allowed()):
+                raise ProjectMismatch("invalid_project_input")
+            with self.project_reader(arguments) as reader:
+                sc = reader.scope
+                if (not isinstance(sc, ProjectScope) or sc.organization_id != scope.organization_id
+                        or sc.user_id != scope.user_id or sc.project_id != scope.project_id):
+                    raise ProjectMismatch("wrong_project_scope")
+                scope = sc
+                prior = store.find_submission(scope.project_id, key)
+                if prior is None:
+                    params = reader.image_parameters(params, source=source, references=refs,
+                                                     reference_limit=self.reference_limit)
+                else:
+                    saved = self.journal.load(store, media=media, scope=scope, account=self.account,
+                                              task=prior.task_id)
+                    original = saved.arguments()["parameters"]
+                    public = {k: v for k, v in original.items()
+                              if k not in ("artifact_id", "reference_artifact_ids", "project_input")}
+                    if (public != params or source != original.get("artifact_id")
+                            or refs != original.get("reference_artifact_ids", [])):
+                        raise ProjectMismatch("conflicting_original_intent")
+                    params = original
         frame = None
         if "references" in params:
             from dataclasses import asdict
@@ -156,7 +195,7 @@ class ManagedTextHost:
             if not isinstance(frame, RegisteredFrame) or frame.artifact_id != version:
                 raise ProjectMismatch("wrong_input_version")
             params.update(artifact_id=version, image_output=asdict(frame))
-        args = dict(key=key, account=self.account, model=model, operation="generate", parameters=params)
+        args = dict(key=key, account=self.account, model=model, operation=operation, parameters=params)
         digest = Orders._intent(task="pending", **args)["input_sha256"]
 
         def permitted():

@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/verdantflarehub/verdantflare-app-muse/internal/core"
@@ -76,40 +77,10 @@ func runProjectLoopback(t *testing.T, mode string) {
 			stop()
 		}
 	}()
-	startReader := func(phase string) string {
-		cmd := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "testdata/project.py")
-		stdin, err := cmd.StdinPipe()
-		must(t, err)
-		stdout, err := cmd.StdoutPipe()
-		must(t, err)
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		must(t, cmd.Start())
-		stops = append(stops, func() {
-			stdin.Close()
-			if err := cmd.Wait(); err != nil {
-				t.Errorf("Image reader: %v %s", err, stderr.String())
-			}
-		})
-		must(t, json.NewEncoder(stdin).Encode(map[string]any{"phase": phase, "fixtures": fixtures, "root": root, "work": work, "tasks": tasks}))
-		line, err := bufio.NewReader(stdout).ReadString('\n')
-		must(t, err)
-		return strings.TrimSpace(line)
-	}
+	startReader := func(phase string) string { return startProjectReader(t, phase, root, fixtures, work, tasks, &stops) }
 	binding := TextReaderBinding{startReader("serve-image"), strings.Repeat("i", 32)}
 	origin := startReader("serve-original")
-	cfg := map[string]string{"MUSE_PROXY_DOMAIN": "image", "MUSE_PROXY_PORT": "8443", "MUSE_PROXY_ORIGINAL_PORT": strings.TrimPrefix(origin, "http://127.0.0.1:")}
-	proxy, err := domainproxy.New(func(key string) string { return cfg[key] })
-	must(t, err)
-	tls := httptest.NewTLSServer(proxy)
-	defer tls.Close()
-	trust := filepath.Join(work, "original.pem")
-	must(t, os.WriteFile(trust, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tls.Certificate().Raw}), 0600))
-	prior := os.Getenv("MUSE_DOMAIN_CA_FILE")
-	t.Setenv("MUSE_DOMAIN_CA_FILE", trust)
-	readOriginal, err := NewProjectOriginalReader(scope, "project-account", TextReaderBinding{tls.URL, strings.Repeat("o", 32)})
-	must(t, err)
-	t.Setenv("MUSE_DOMAIN_CA_FILE", prior)
+	readOriginal := projectOriginalTLS(t, scope, work, origin)
 	lookup, err := NewProjectImageLookup(scope, "project-account", binding)
 	must(t, err)
 	actor := Principal{scope, core.Image}
@@ -422,4 +393,128 @@ func runProjectLoopback(t *testing.T, mode string) {
 		t.Log("rejected muted V4 and verified original")
 	}
 	t.Log("registered Image result -> original first frame -> registered Video result OK")
+}
+
+func startProjectReader(t *testing.T, phase, root, fixtures, work string, tasks map[core.Media]string, stops *[]func()) string {
+	ctx := t.Context()
+	cmd := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "testdata/project.py")
+	stdin, err := cmd.StdinPipe()
+	must(t, err)
+	stdout, err := cmd.StdoutPipe()
+	must(t, err)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	must(t, cmd.Start())
+	*stops = append(*stops, func() {
+		stdin.Close()
+		if err := cmd.Wait(); err != nil {
+			t.Errorf("Image reader: %v %s", err, stderr.String())
+		}
+	})
+	must(t, json.NewEncoder(stdin).Encode(map[string]any{"phase": phase, "fixtures": fixtures, "root": root, "work": work, "tasks": tasks}))
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	must(t, err)
+	return strings.TrimSpace(line)
+}
+
+func TestProjectImageMCP(t *testing.T) {
+	root, fixtures := os.Getenv("MUSE_DOMAIN_CHECKOUT"), os.Getenv("MUSE_LOCAL_FIXTURES")
+	if root == "" || fixtures == "" {
+		t.Skip("requires local Image MCP and fixtures")
+	}
+	ctx := t.Context()
+	work := t.TempDir()
+	var stops []func()
+	defer func() {
+		for _, stop := range stops {
+			stop()
+		}
+	}()
+	origin := startProjectReader(t, "serve-image", root, fixtures, work, nil, &stops)
+	sc := core.Scope{Org: "00000000-0000-7000-8000-000000000011", User: "00000000-0000-7000-8000-000000000012", Project: "00000000-0000-7000-8000-000000000013"}
+	lookup, err := NewProjectImageLookup(sc, "project-account", TextReaderBinding{origin, strings.Repeat("i", 32)})
+	must(t, err)
+	h := testHost(t, filepath.Join(work, "muse.db"))
+	must(t, h.Store.SetGrant(ctx, sc.Org, "project-account", core.Image, true))
+	h.Authenticate = func(r *http.Request) (Principal, error) {
+		if r.Header.Get("Authorization") != "Bearer "+strings.Repeat("m", 32) || r.Header.Get("X-User-Id") != sc.User || r.Header.Get("X-Organization-Id") != sc.Org || r.Header.Get("X-Project-Id") != sc.Project {
+			return Principal{}, core.ErrAccess
+		}
+		return Principal{sc, core.Image}, nil
+	}
+	h.Admit = allow
+	h.ResolveInput = DomainResolver(lookup, nil)
+	readOriginal := projectOriginalTLS(t, sc, work, startProjectReader(t, "serve-original", root, fixtures, work, nil, &stops))
+	var posts atomic.Int32
+	routes := h.Routes()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" {
+			posts.Add(1)
+		}
+		routes.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	for n := 0; n < 2; n++ {
+		cmd := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "testdata/project.py")
+		input, _ := json.Marshal(map[string]any{"phase": "create-mcp", "root": root, "work": work, "fixtures": fixtures, "url": srv.URL, "restart": n > 0})
+		cmd.Stdin = bytes.NewReader(input)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("MCP: %v %s", err, stderr.String())
+		}
+		pending, e := h.Store.Pending(ctx, sc)
+		must(t, e)
+		if len(pending) != 3 || posts.Load() != 3 {
+			t.Fatal("missing or duplicate orders", len(pending))
+		}
+		for _, item := range pending {
+			task, e := lookup(ctx, Principal{sc, core.Image}, item.DomainTask)
+			must(t, e)
+			if task.Kind != "user_import" || task.Scope.Revision != "00000000-0000-7000-8000-000000000014" {
+				t.Fatal("lost import")
+			}
+			if n == 1 {
+				req, e := h.Store.RecoverRequest(ctx, task.Intent.request(Principal{sc, core.Image}))
+				must(t, e)
+				data, refs, e := readOriginal(ctx, req)
+				must(t, e)
+				if (len(data) > 0) != (task.Artifact != "") || len(refs) != len(task.References) {
+					t.Fatal("wrong original count")
+				}
+			}
+			switch item.Key {
+			case "edit":
+				if task.Purpose != "edit" || task.Artifact == "" || len(task.References) != 0 {
+					t.Fatal("lost source")
+				}
+			case "edit-ref":
+				if task.Purpose != "edit" || task.Artifact == "" || len(task.References) != 1 || task.Artifact == task.References[0].Artifact {
+					t.Fatal("lost edit reference")
+				}
+			case "refs":
+				if task.Purpose != "reference" || task.Artifact != "" || len(task.References) != 2 || !strings.HasSuffix(task.References[0].Artifact, "2") || !strings.HasSuffix(task.References[1].Artifact, "1") {
+					t.Fatal("reference order changed")
+				}
+			default:
+				t.Fatal("unknown task")
+			}
+		}
+	}
+}
+
+func projectOriginalTLS(t *testing.T, scope core.Scope, work, origin string) func(context.Context, core.Request) ([]byte, []core.ReferenceData, error) {
+	cfg := map[string]string{"MUSE_PROXY_DOMAIN": "image", "MUSE_PROXY_PORT": "8443", "MUSE_PROXY_ORIGINAL_PORT": strings.TrimPrefix(origin, "http://127.0.0.1:")}
+	proxy, err := domainproxy.New(func(key string) string { return cfg[key] })
+	must(t, err)
+	tls := httptest.NewTLSServer(proxy)
+	t.Cleanup(tls.Close)
+	trust := filepath.Join(work, "original.pem")
+	must(t, os.WriteFile(trust, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tls.Certificate().Raw}), 0600))
+	prior := os.Getenv("MUSE_DOMAIN_CA_FILE")
+	t.Setenv("MUSE_DOMAIN_CA_FILE", trust)
+	readOriginal, err := NewProjectOriginalReader(scope, "project-account", TextReaderBinding{tls.URL, strings.Repeat("o", 32)})
+	must(t, err)
+	t.Setenv("MUSE_DOMAIN_CA_FILE", prior)
+	return readOriginal
 }

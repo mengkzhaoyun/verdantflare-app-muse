@@ -252,7 +252,8 @@ if cfg["phase"] in ("serve-image", "serve-original"):
     sc = project_scope()
     owner = TextScope(sc.organization_id, sc.user_id, sc.project_id)
     def authorized(scope, media, account, task):
-        return (scope, media, account, task) == (owner, "image", "project-account", cfg["tasks"]["image"])
+        return ((scope, media, account) == (owner, "image", "project-account")
+                and (cfg["tasks"] is None or task == cfg["tasks"]["image"]))
 
     reader = TextIntentReader(IntentReader(work / "host.db"), _ImageReader(work / "image.db"),
                               scope=owner, media="image", account="project-account",
@@ -290,6 +291,10 @@ if cfg["phase"] in ("serve-image", "serve-original"):
             server.should_exit = True
             thread.join(timeout=5)
             assert not thread.is_alive()
+elif cfg["phase"] == "create-mcp":
+    import asyncio
+    from image_admission import exercise
+    asyncio.run(exercise(cfg, work, project_scope(), fixture_for))
 elif cfg["phase"].startswith("frame-"):
     from frame import handoff
     print(json.dumps(handoff(cfg, work, project_scope(), images, videos, video, DropReply)))
