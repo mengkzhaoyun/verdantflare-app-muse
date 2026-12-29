@@ -4,6 +4,7 @@ from dataclasses import asdict
 from hashlib import sha256
 import json
 import sqlite3
+from pathlib import Path
 
 from muse_orders import Orders, _consistent
 from muse_image import ImageOriginal
@@ -23,11 +24,42 @@ _PHASES = {
 }
 
 
-class ProjectJournal:
-    """Use a durable private file outside the channel and domain task databases."""
+class IntentReader:
+    """Lookup only. Never initialize a missing journal during recovery."""
 
     def __init__(self, path):
         self.path = path
+
+    @staticmethod
+    def _encode(loaded):
+        return json.dumps(loaded.binding(), sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    def load(self, store, *, media, scope, account, task, for_submission=False):
+        """Resume by authorized identity and task ID without trusting the live parameters."""
+        identity = (scope.organization_id, media, Orders._id(task))
+        uri = Path(self.path).absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            row = db.execute("""SELECT binding,idem FROM muse_project_intents
+                                WHERE org=? AND media=? AND task=?""", identity).fetchone()
+        if not row:
+            raise ProjectMismatch("missing_original_intent")
+        binding = json.loads(row[0])
+        expected = binding["intent"]
+        if (expected["domain_task_id"] != task or expected["idempotency_key"] != row[1]
+                or binding["media"] != media or binding["scope"] != asdict(scope)):
+            raise ProjectMismatch("wrong_task_scope")
+        loaded = load_project_task(store, media=media, scope=scope, account=account, expected=expected,
+                                   for_submission=for_submission)
+        if self._encode(loaded) != row[0]:
+            raise ProjectMismatch("conflicting_original_intent")
+        return loaded
+
+
+class ProjectJournal(IntentReader):
+    """Use a durable private file outside the channel and domain task databases."""
+
+    def __init__(self, path):
+        super().__init__(path)
         with closing(sqlite3.connect(path)) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS muse_project_intents (
                 org TEXT NOT NULL, media TEXT NOT NULL, task TEXT NOT NULL,
@@ -59,10 +91,6 @@ class ProjectJournal:
                 call_id TEXT NOT NULL, slot INTEGER NOT NULL, digest TEXT NOT NULL, info TEXT NOT NULL,
                 PRIMARY KEY(call_id,slot))""")
 
-    @staticmethod
-    def _encode(loaded):
-        return json.dumps(loaded.binding(), sort_keys=True, separators=(",", ":"), allow_nan=False)
-
     def prepare(self, store, *, media, scope, account, expected):
         """First admission only. Never reconstruct a missing journal during recovery."""
         loaded = load_project_task(store, media=media, scope=scope, account=account, expected=expected)
@@ -79,25 +107,6 @@ class ProjectJournal:
                                 WHERE org=? AND media=? AND task=?""", identity).fetchone()
             if row != (binding,):
                 raise ProjectMismatch("conflicting_original_intent")
-        return loaded
-
-    def load(self, store, *, media, scope, account, task, for_submission=False):
-        """Resume by authorized identity and task ID without trusting the live parameters."""
-        identity = (scope.organization_id, media, Orders._id(task))
-        with closing(sqlite3.connect(self.path)) as db:
-            row = db.execute("""SELECT binding,idem FROM muse_project_intents
-                                WHERE org=? AND media=? AND task=?""", identity).fetchone()
-        if not row:
-            raise ProjectMismatch("missing_original_intent")
-        binding = json.loads(row[0])
-        expected = binding["intent"]
-        if (expected["domain_task_id"] != task or expected["idempotency_key"] != row[1]
-                or binding["media"] != media or binding["scope"] != asdict(scope)):
-            raise ProjectMismatch("wrong_task_scope")
-        loaded = load_project_task(store, media=media, scope=scope, account=account, expected=expected,
-                                   for_submission=for_submission)
-        if self._encode(loaded) != row[0]:
-            raise ProjectMismatch("conflicting_original_intent")
         return loaded
 
     @staticmethod

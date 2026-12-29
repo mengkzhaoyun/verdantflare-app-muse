@@ -46,7 +46,28 @@ func TestManagedCreate(t *testing.T) {
 			account := fmt.Sprintf("muse_%x", sha256.Sum256(identity))
 			check(t, db.BindDesktopAccount(ctx, sc, proof))
 			check(t, db.SetGrant(ctx, sc.Org, account, media, true))
+			projectToken := key()
+			var projectCalls, denyAt atomic.Int32
+			project := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				if r.Method != "POST" || r.URL.RequestURI() != "/internal/v1/project/open" ||
+					r.Header.Get("Authorization") != "Bearer "+projectToken || r.Header.Get("X-Organization-Id") != sc.Org ||
+					r.Header.Get("X-Request-Id") == "" || json.NewDecoder(r.Body).Decode(&body) != nil ||
+					len(body) != 2 || body["project_id"] != sc.Project || body["require_write"] != true {
+					t.Error("wrong project service identity or permission")
+					w.WriteHeader(403)
+					return
+				}
+				if r.Header.Get("X-User-Id") != sc.User || projectCalls.Add(1) == denyAt.Load() {
+					w.WriteHeader(403)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, "{}")
+			}))
+			defer project.Close()
 			run := func(ctx context.Context, mode string, cfg map[string]string, out any) error {
+				cfg["project_url"], cfg["project_token"] = project.URL, projectToken
 				raw, _ := json.Marshal(cfg)
 				cmd := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "testdata/create.py", string(media), work, mode)
 				cmd.Stdin = bytes.NewReader(raw)
@@ -74,7 +95,7 @@ func TestManagedCreate(t *testing.T) {
 					t.Error("reader failed", e)
 				}
 			}()
-			check(t, json.NewEncoder(in).Encode(map[string]string{"account": account, "token": readToken}))
+			check(t, json.NewEncoder(in).Encode(map[string]string{"account": account, "token": readToken, "project_url": project.URL, "project_token": projectToken}))
 			lines := bufio.NewScanner(out)
 			if !lines.Scan() {
 				t.Fatal("lookup unavailable")
@@ -121,6 +142,14 @@ func TestManagedCreate(t *testing.T) {
 			p := channel.Principal{Scope: sc, Media: media}
 			if _, err = wrong(ctx, p, first); err == nil {
 				t.Fatal("execution credential read task")
+			}
+			before := projectCalls.Load()
+			if before == 0 {
+				t.Fatal("no project checks on creation")
+			}
+			denyAt.Store(before + 2)
+			if _, err = lookup(ctx, p, first); err == nil || projectCalls.Load() != before+2 {
+				t.Fatal("revocation during lookup ignored")
 			}
 			task, err := lookup(ctx, p, first)
 			check(t, err)
