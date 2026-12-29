@@ -13,6 +13,7 @@ from muse_composer import ComposerStopped, Trace
 from muse_desktop import Controller, HOME, Viewer
 from muse_dispatch import dispatch_task
 from muse_response import observe_submission
+from muse_original import read_viewer
 
 
 # No connection to Muse. The synthetic owner is visible only if Chromium opens

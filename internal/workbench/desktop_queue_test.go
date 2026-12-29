@@ -267,7 +267,14 @@ func TestManagedDesktopQueue(t *testing.T) {
 					data, e := os.ReadFile(filepath.Join(root, file))
 					check(t, e)
 					trace := core.WebsiteTrace{Thread: "thread", Message: "00000000-0000-4000-8000-000000000001", Execution: "00000000-0000-4000-8000-000000000002", Job: call.Job}
-					reader := &offlineOriginal{data: data, mime: mime}
+					cmd := exec.CommandContext(ctx, "python", "-B", "-X", "utf8", "../../clients/browser/test_muse_original.py", string(media))
+					cmd.Stderr = os.Stderr
+					extracted, e := cmd.Output()
+					check(t, e)
+					if !bytes.Equal(extracted, data) {
+						t.Fatal("viewer changed original")
+					}
+					reader := &offlineOriginal{data: extracted, mime: mime}
 					collect := func() error { return q.Collect(ctx, media, task.Intent.Task, call.Key, reader) }
 					reader.seen = core.DesktopEvidence{Proof: strings.Repeat("1", 64), Trace: trace}
 					if collect() != core.ErrAccess {
