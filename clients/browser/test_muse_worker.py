@@ -103,7 +103,9 @@ class WorkerTests(unittest.TestCase):
                 box = field.locator.return_value
                 box.locator.return_value.count.side_effect = [1, 0]
                 box.locator.return_value.evaluate.return_value = 0
-                box.get_by_text.return_value.filter.return_value.count.return_value = 0
+                notices = box.get_by_text.return_value
+                notices.or_.return_value = notices
+                notices.filter.return_value.count.return_value = 0
                 with managed_session(self.owner, self.scope, **self.params) as sender:
                     if action == "takeover":
                         self.assertEqual(self.open(), 409)

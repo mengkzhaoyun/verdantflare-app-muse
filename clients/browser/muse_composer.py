@@ -52,7 +52,17 @@ class Trace:
 _FORMATS = {"image/png": "png", "image/webp": "webp", "image/jpeg": "jpg"}
 _MESSAGE = re.compile(r"^(消息|訊息|Message)$", re.I)
 _SEND = re.compile(r"^(发送|發送|Send)(消息|訊息| message)?$", re.I)
-_PAYMENT = re.compile(r"积分|点数|支付|付款|升级|订阅|credits?|upgrade|payment|subscribe", re.I)
+_PAYMENT = re.compile(
+    r"积分|積分|点数|點數|支付|付款|升级|升級|订阅|訂閱|credits?|upgrade|payment|subscribe"
+    r"|\b(?:buy|purchase|additional|extra|\d+)\s+(?:(?:additional|more|extra)\s+)?(?:muse\s+)?tokens?\b"
+    r"|\busage\s+limit\s+(?:reached|exceeded)\b|\breached\s+(?:your\s+)?(?:free\s+)?(?:weekly\s+)?usage\s+limit\b"
+    r"|(?:购买|購買|额外|額外|\d+)\s*(?:其他|额外|額外|更多)?的?\s*(?:Muse\s*)?(?:符元|代币|代幣|令牌)"
+    r"|(?:使用|免费|免費)(?:额度|額度|量)上限", re.I)
+
+
+def _payment_notice(root):
+    notices = root.get_by_text(_PAYMENT).or_(root.get_by_role("button", name=_PAYMENT))
+    return notices.or_(root.get_by_role("link", name=_PAYMENT)).filter(visible=True).count() > 0
 
 
 def verify_previews(box, items):
@@ -154,7 +164,7 @@ class Composer:
         box = field.locator('xpath=ancestor::*[@role="button"][1]')
         upload = box.locator('input[type=file]')
         self._check_empty(box, upload)
-        if box.get_by_text(_PAYMENT).filter(visible=True).count():
+        if _payment_notice(box):
             raise ComposerStopped("manual_action_required")
         return field, box, upload
 
@@ -185,7 +195,7 @@ class Composer:
             if self.claim(self.media, text, attachments) is not True:
                 raise ComposerStopped("not_claimed")
             self._guard(url)
-            if field.input_value(timeout=1500) or box.get_by_text(_PAYMENT).filter(visible=True).count():
+            if field.input_value(timeout=1500) or _payment_notice(box):
                 raise ComposerStopped("composer_changed")
             self._check_empty(box, upload)
             if files:
@@ -219,7 +229,7 @@ class Composer:
                         self._check_empty(box, upload)
                     if (page.url != url or field.input_value(timeout=1500) != text or
                             send.count() != 1 or not send.evaluate("(n,b) => n === b && !n.disabled", button)
-                            or box.get_by_text(_PAYMENT).filter(visible=True).count()):
+                            or _payment_notice(box)):
                         raise ComposerStopped("composer_changed")
                 if stage is not None:
                     document = page.evaluate_handle("document")

@@ -203,6 +203,40 @@ class BrowserSenderTests(unittest.TestCase):
             self.page.locator(f'[role={role}]').evaluate("n=>n.remove()")
         self.assertEqual(self.claims, 0)
 
+    def test_muse_token_prompts(self):
+        for markup in (
+            '<button>Buy additional tokens</button>',
+            '<button aria-label="Buy additional Muse tokens"></button>',
+            '<a href="#">購買其他符元</a>',
+            '<span>购买额外的 Muse 代币</span>',
+            '<span>Uses 20 Muse tokens</span>',
+            '<span>每週免費使用額度上限</span>',
+            '<span>Free weekly usage limit reached</span>',
+        ):
+            with self.subTest(markup=markup):
+                self.claims = 0
+                self.page.goto("https://muse.ai/")
+                self.page.evaluate("s=>send.parentElement.insertAdjacentHTML('beforeend',s)", markup)
+                with self.assertRaisesRegex(ComposerStopped, "manual_action_required"):
+                    self.sender().send_once("test")
+                self.assertEqual(self.claims, 0)
+                self.assertEqual(self.page.evaluate("submissions"), 0)
+
+        self.claims = 0
+        self.page.goto("https://muse.ai/")
+        self.page.evaluate("""field.addEventListener('input',()=>document.body.insertAdjacentHTML(
+            'beforeend','<div role=status>Buy additional tokens</div>'))""")
+        with self.assertRaisesRegex(ComposerStopped, "manual_action_required"):
+            self.sender(media="video").send_once("landscape")
+        self.assertEqual(self.page.evaluate("submissions"), 0)
+        self.assertFalse(self.pinned)
+
+    def test_unrelated_token_text(self):
+        self.page.evaluate("""send.parentElement.insertAdjacentHTML('beforeend',
+            '<button hidden aria-label="Buy additional tokens"></button><span>Token count</span>')""")
+        self.assertEqual(self.sender().send_once("landscape with arcade tokens"), self.receipt)
+        self.assertEqual(self.page.evaluate("submissions"), 1)
+
     def test_existing_draft_is_untouched(self):
         self.page.locator("textarea").fill("existing")
         with self.assertRaisesRegex(ComposerStopped, "composer_not_empty"):
