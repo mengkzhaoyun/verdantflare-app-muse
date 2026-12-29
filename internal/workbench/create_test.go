@@ -23,19 +23,26 @@ import (
 	"github.com/verdantflarehub/verdantflare-app-muse/internal/core"
 )
 
-func TestManagedCreate(t *testing.T) { testManagedCreate(t, false) }
+func TestManagedCreate(t *testing.T) { testManagedCreate(t, "") }
+func TestManagedImageCollection(t *testing.T) {
+	if os.Getenv("MUSE_LOCAL_FIXTURES") == "" {
+		t.Skip("offline image required")
+	}
+	testManagedCreate(t, core.Image)
+}
 func TestManagedFrameCreate(t *testing.T) {
 	if os.Getenv("MUSE_BROWSER_TEST") != "1" || os.Getenv("MUSE_LOCAL_FIXTURES") == "" {
 		t.Skip("offline frame and browser required")
 	}
-	testManagedCreate(t, true)
+	testManagedCreate(t, core.Video)
 }
-func testManagedCreate(t *testing.T, withFrame bool) {
+func testManagedCreate(t *testing.T, collect core.Media) {
+	withFrame := collect == core.Video
 	if os.Getenv("MUSE_DOMAIN_CHECKOUT") == "" || os.Getenv("MUSE_TEST_DEPS") == "" {
 		t.Skip("requires local MCP services and dependencies")
 	}
 	for _, media := range []core.Media{core.Image, core.Video} {
-		if withFrame && media != core.Video {
+		if collect != "" && media != collect {
 			continue
 		}
 		t.Run(string(media), func(t *testing.T) {
@@ -53,7 +60,7 @@ func testManagedCreate(t *testing.T, withFrame bool) {
 				token = c.Video
 			}
 			proof := fmt.Sprintf("%x", sha256.Sum256([]byte(key())))
-			if withFrame {
+			if collect != "" {
 				sc = core.Scope{Org: "11111111-1111-7111-8111-111111111111", User: "22222222-2222-7222-8222-222222222222", Project: "33333333-3333-7333-8333-333333333333"}
 				ids, _ := json.Marshal([]string{sc.Org, sc.User, sc.Project})
 				t.Setenv("TEST_FRAME_SCOPE", string(ids))
@@ -194,6 +201,29 @@ func testManagedCreate(t *testing.T, withFrame bool) {
 			if task.Intent.Task != first || task.Intent.Key != "my-task" {
 				t.Fatal("wrong task")
 			}
+			if collect == core.Image {
+				req, e := db.RecoverRequest(ctx, core.Request{Scope: sc, Key: task.Intent.Key, DomainTask: first, Account: account, Media: media, Model: model, Operation: "generate", InputHash: task.Intent.Digest})
+				check(t, e)
+				call, e := db.Claim(ctx, req)
+				check(t, e)
+				data, e := os.ReadFile(filepath.Join(os.Getenv("MUSE_LOCAL_FIXTURES"), "I5-iceland.webp"))
+				check(t, e)
+				job := "call_11111111111111111111111111111111"
+				bind := call.Binding(sc)
+				check(t, db.RecordReceipt(ctx, bind, job, ""))
+				check(t, db.Manifest(ctx, bind, job, []core.Original{{MIME: "image/webp", Size: int64(len(data)), SHA256: fmt.Sprintf("%x", sha256.Sum256(data))}}))
+				check(t, db.Deliver(ctx, bind, job, 0, data))
+				var version string
+				for range 2 {
+					var fixed string
+					check(t, run(ctx, "register", map[string]string{"origin": server.URL, "token": token, "account": account, "task": first}, &fixed))
+					if fixed == "" || version != "" && version != fixed || posts.Load() != 1 {
+						t.Fatal("duplicate or changed image")
+					}
+					version = fixed
+				}
+				return
+			}
 			if withFrame {
 				if task.Frame == nil || task.Frame.SHA256 != parent.SHA256 {
 					t.Fatal("unbound source")
@@ -276,7 +306,6 @@ func testManagedCreate(t *testing.T, withFrame bool) {
 					t.Fatal("frame receipt or duplicate submission")
 				}
 				checkFrameRecovery(t, ctx, db, sc, c, cfg.RecoveryConfig, socket, verify, call, work, &projectCalls, &denyAt)
-				reading.Store(true)
 				var version string
 				for range 2 {
 					var fixed string
@@ -285,6 +314,13 @@ func testManagedCreate(t *testing.T, withFrame bool) {
 						t.Fatal("changed original version")
 					}
 					version = fixed
+					reading.Store(true)
+					var result string
+					check(t, run(ctx, "result", map[string]string{"origin": server.URL, "token": token, "account": account, "task": first}, &result))
+					reading.Store(false)
+					if result != fixed {
+						t.Fatal("wrong MCP version")
+					}
 				}
 				if posts.Load() != 1 {
 					t.Fatal("recovery resubmitted")

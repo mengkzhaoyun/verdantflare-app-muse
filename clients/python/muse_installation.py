@@ -65,13 +65,13 @@ class _ImageReader:
             return TaskRecord.from_row(row)
 
 
-def _reader(media, *, submission=False, frame=False):
-    role = "FRAME_TOKEN" if frame else ("INPUT_TOKEN" if submission else "LOOKUP_TOKEN")
-    path, scope, account, token = _config(media, role)
+def _domain(media, scope, account, *, readonly):
     if media == "image":
         from src.channel_authority import authorize, create_client
         from src.tasks import TaskStore
-        store = _ImageReader(TaskStore.from_environment().db_path)
+        store = TaskStore.from_environment()
+        if readonly:
+            store = _ImageReader(store.db_path)
     else:
         from app.delivery import authorize
         from app.tasks import TaskStore
@@ -105,9 +105,54 @@ def _reader(media, *, submission=False, frame=False):
         with create_client() as client:
             return authorize(client, sc.project_id, authority=owner, require_write=True) == owner
 
+    return store, authorized
+
+
+def collect_original(media, task, slot, *, station, allowed, expected_image=None):
+    """Internal host operation. The host supplies a scoped Station service client
+    and an independent archive decision. Neither comes from the tool request.
+    """
+    from muse_managed import managed_reader
+    from muse_output import register
+    from muse_project import ProjectMismatch
+
+    path, scope, account, token = _config(media, "TOKEN")
+    origin = os.environ.get("MUSE_ORIGIN")
+    prefix = media.upper() + "_ARTIFACT_SERVICE_"
+    endpoint = os.getenv(prefix + "URL", "").rstrip("/")
+    credential = os.getenv(prefix + "TOKEN", "")
+    if (not callable(allowed) or type(slot) is not int or not 0 <= slot < 2**63
+            or not credential or credential in (token, os.environ[media.upper() + "_PROJECT_SERVICE_TOKEN"])
+            or station.base_url.scheme != "https" or station.base_url.userinfo
+            or not station.base_url.host or station.base_url.raw_path != b"/"
+            or str(station.base_url).rstrip("/") != endpoint
+            or station.headers.get("authorization") != "Bearer " + credential):
+        raise ProjectMismatch("invalid_collection_binding")
+    task = Orders._id(task)
+    store, authorized = _domain(media, scope, account, readonly=False)
+
+    def check(sc, domain, tid):
+        return ((sc, domain, tid) == (scope, media, task)
+                and allowed(scope, media, account, task, slot) is True
+                and authorized(scope, media, account, task))
+
+    if not check(scope, media, task):
+        raise ProjectMismatch("archive_authorization_required")
+    journal = ProjectJournal(path)
+    identity = dict(scope=scope, account=account, task=task, slot=slot)
+    with managed_reader(origin=origin, token=token, media=media, scope=scope) as reader:
+        data = journal.result(store, reader, expected_image=expected_image, **identity)
+    return register(journal, store, station, media=media, data=data, authorize=check, **identity)
+
+
+def _reader(media, *, submission=False, frame=False):
+    role = "FRAME_TOKEN" if frame else ("INPUT_TOKEN" if submission else "LOOKUP_TOKEN")
+    path, scope, account, token = _config(media, role)
+    store, authorized = _domain(media, scope, account, readonly=True)
     if frame:
         from src.content_rating import ContentRatingStore
         from src.order_view import registered_result
+        from src.tasks import TaskStore
         images = TaskStore.from_environment()
         ratings = ContentRatingStore(images.db_path, domain="image")
         actor = dict(organization_id=scope.organization_id, user_id=scope.user_id)

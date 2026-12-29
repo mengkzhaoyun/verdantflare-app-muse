@@ -109,6 +109,8 @@ if mode in ("lookup", "input", "frame"):
 
 if media == "image":
     from src import server
+    import logging
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 else:
     from app import server
 if mode == "cancel":
@@ -141,16 +143,60 @@ def allowed(sc, domain, account, key, model, digest):
             and model == args["model"] and key == "my-task" and len(digest) == 64)
 
 
+def collect_slot(scope, task, account, data):
+    import httpx
+    from muse_installation import collect_original
+    from muse_project import ProjectMismatch
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "channel/testdata"))
+    from station import check_registration
+
+    assert not os.getenv("MUSE_TEST_STATION_URL")
+
+    def allowed(*args):
+        return args == (scope, media, account, task, 0)
+
+    def reject(req):
+        raise AssertionError("unauthorized upload")
+
+    endpoint = "https://station.invalid"
+    os.environ[domain + "_ARTIFACT_SERVICE_URL"] = endpoint
+    os.environ[domain + "_ARTIFACT_SERVICE_TOKEN"] = "fixture"
+    for url, key in [("https://other.invalid", "fixture"), (endpoint, cfg["token"])]:
+        with httpx.Client(base_url=url, headers={"Authorization": "Bearer " + key},
+                          transport=httpx.MockTransport(reject)) as client:
+            try:
+                collect_original(media, task, 0, station=client, allowed=allowed)
+            except ProjectMismatch as exc:
+                assert str(exc) == "invalid_collection_binding"
+            else:
+                raise AssertionError("wrong Station accepted")
+
+    decisions = iter([True, False])
+    with httpx.Client(base_url=endpoint, headers={"Authorization": "Bearer fixture"},
+                      transport=httpx.MockTransport(reject)) as client:
+        for slot, policy in [(0, lambda *args: False), (1, allowed), (0, lambda *args: next(decisions))]:
+            try:
+                collect_original(media, task, slot, station=client, allowed=policy)
+            except ProjectMismatch as exc:
+                assert str(exc) == "archive_authorization_required"
+            else:
+                raise AssertionError("unauthorized collection")
+
+    def collect(client):
+        client.headers["Authorization"] = "Bearer fixture"
+        return collect_original(media, task, 0, station=client, allowed=allowed)
+
+    check_registration(Path(work), store, scope, task, media, account, data, 0, 1,
+                       journal_name="journal.db", collect=collect)
+
+
 def register_video():
     from hashlib import sha256
     from unittest.mock import patch
     import httpx
     from app import film_archive
     from muse_journal import ProjectJournal
-    from muse_managed import managed_reader
     from muse_task import TextScope
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "channel/testdata"))
-    from station import check_registration
 
     assert media == "video" and not os.getenv("MUSE_TEST_STATION_URL")
     task, account = cfg["task"], cfg["account"]
@@ -158,13 +204,14 @@ def register_video():
     identity = dict(scope=scope, account=account, task=task)
     journal = ProjectJournal(os.environ[prefix+"JOURNAL"])
     fixtures = Path(os.environ["MUSE_LOCAL_FIXTURES"])
-    with managed_reader(origin=cfg["origin"], token=cfg["token"], media=media, scope=scope) as reader:
-        data = journal.result(store, reader, **identity)
-    assert data == (fixtures / "V4-iceland-original.mp4").read_bytes()
-    review = journal.compare_first_frame(store, **identity, source=(fixtures / "I5-iceland.webp").read_bytes(),
-                                         video=data, authorize=lambda s,m,t: (s,m,t) == (scope,media,task))
-    print("First frame SSIM", review["ssim"], file=sys.stderr)
-    check_registration(Path(work), store, scope, task, media, account, data, 0, 1, journal_name="journal.db")
+    data = (fixtures / "V4-iceland-original.mp4").read_bytes()
+    if mode == "register":
+        collect_slot(scope, task, account, data)
+        review = journal.compare_first_frame(store, **identity, source=(fixtures / "I5-iceland.webp").read_bytes(),
+                                             video=data, authorize=lambda s,m,t: (s,m,t) == (scope,media,task))
+        print("First frame SSIM", review["ssim"], file=sys.stderr)
+        print(json.dumps(store.get(task).artifact_id))
+        return
     station = json.loads((Path(work) / "video0.json").read_text())
     fixed = "vfa1_" + station["version_id"]
 
@@ -198,7 +245,13 @@ def register_video():
 
 caller = server.CALLER.set(owner)
 try:
-    if mode == "register":
+    if mode == "register" and media == "image":
+        from muse_task import TextScope
+        collect_slot(TextScope(org, user, project), cfg["task"], cfg["account"],
+                     (Path(os.environ["MUSE_LOCAL_FIXTURES"]) / "I5-iceland.webp").read_bytes())
+        print(json.dumps(store.get(cfg["task"]).artifact_id))
+        sys.exit()
+    if mode in ("register", "result"):
         register_video()
         sys.exit()
     assert call().is_error
