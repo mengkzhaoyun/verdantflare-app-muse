@@ -185,6 +185,53 @@ class StoredDispatchTests(unittest.TestCase):
                 for event in sink.getvalue().splitlines():
                     self.assertEqual(json.loads(event)[3:], [trace.thread, trace.message, trace.execution, job])
 
+    def test_interrupted_message_survives_restart_without_resend_or_collection(self):
+        from muse_dispatch import dispatch_task, stored_message
+        from muse_response import MessageReceipt, SubmissionReview
+        task = source()
+        message = render_message(task)
+        scope = _scope_id(task.binding()["scope"])
+        proof = "a"*64
+        mid = "00000000-0000-4000-8000-000000000001"
+        review = SubmissionReview(None)
+        review.before = frozenset()
+
+        @contextmanager
+        def session(owner, scope, *, check_account, claim, **kwargs):
+            self.assertTrue(check_account(proof))
+
+            def send(*args, **kw):
+                if not claim("image", message, ()):
+                    raise ComposerStopped("not_claimed")
+                review.record_message(MessageReceipt(mid))
+                raise ComposerStopped("interrupted")
+            yield SimpleNamespace(send_once=send)
+
+        stream = Mock()
+        stream.exchange.return_value = True
+        with TemporaryDirectory() as root, patch("muse_dispatch.managed_session", session):
+            owner = SimpleNamespace(scope=scope, root=Path(root))
+            folder = owner.root / scope
+            folder.mkdir()
+            for error in ("interrupted", "not_claimed"):
+                with self.assertRaisesRegex(ComposerStopped, error):
+                    dispatch_task(owner, task, reload_task=lambda: task, render=render_message,
+                                  observe=Mock(), stream=stream, review=review)
+                owner = SimpleNamespace(scope=scope, root=Path(root))
+                self.assertEqual(stored_message(owner, task, message, proof), mid)
+            path, = folder.iterdir()
+            self.assertEqual(path.suffix, ".pending")
+            for secret in (proof, "account", "owner", "山湖", "project", "task"):
+                self.assertNotIn(secret.encode(), path.read_bytes())
+            with self.assertRaises(ComposerStopped):
+                stored_trace(owner, task, message, proof)
+            for text, token in ((message+"x", proof), (message, "b"*64)):
+                with self.assertRaises(ComposerStopped):
+                    stored_message(owner, task, text, token)
+            path.write_bytes(path.read_bytes().replace(mid.encode(), (mid[:-1]+"2").encode()))
+            with self.assertRaises(ComposerStopped):
+                stored_message(owner, task, message, proof)
+
     def test_private_receipt_restart(self):
         task = source()
         message = render_message(task)

@@ -1,15 +1,22 @@
 """Correlate an in-flight form request, never an activity-history response."""
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 from muse_composer import AcceptanceUnknown
 from muse_desktop import HOME
+
+
+@dataclass(frozen=True)
+class MessageReceipt:
+    """Only a correlated response can supply this intermediate identifier."""
+    message: str
 
 
 @contextmanager
 def observe_submission(page, matches_input, decode, timeout=10000):
     """The private adapter must verify the operation and exact normalized inputs.
 
-    decode extracts only a Trace from the correlated response. No fallback to
+    decode extracts a Trace or MessageReceipt from the correlated response. No fallback to
     the latest chat, other requests, or identifiers supplied by a caller.
     """
     candidates = []
@@ -40,6 +47,10 @@ def observe_submission(page, matches_input, decode, timeout=10000):
             raise AcceptanceUnknown("submission_unknown")
         evidence = decode(response)
         if invalid or len(candidates) != 1:
+            raise AcceptanceUnknown("submission_unknown")
+        if isinstance(evidence, MessageReceipt):
+            if callable(getattr(result, "on_message", None)):
+                result.on_message(evidence)
             raise AcceptanceUnknown("submission_unknown")
         return evidence
 
@@ -119,7 +130,9 @@ class SocketResponses:
                     source, ticket = socket, match
                 elif source is socket:
                     item = decode(frame, ticket)
-                    if item is not None:
+                    if isinstance(item, MessageReceipt):
+                        result.on_message(item)
+                    elif item is not None:
                         if evidence is not None and item != evidence:
                             invalid = True
                         evidence = item
@@ -468,6 +481,19 @@ class SubmissionReview:
     def __init__(self, observe):
         self.observe = observe
         self.before = None
+        self.intermediate = None
+        self.remember = None
+
+    def record_message(self, item):
+        from muse_composer import _UUID
+        if (self.before is None or not isinstance(item, MessageReceipt)
+                or not isinstance(item.message, str) or not _UUID.fullmatch(item.message)
+                or item.message in self.before or not callable(self.remember)
+                or (self.intermediate is not None and self.intermediate != item)):
+            raise AcceptanceUnknown("submission_unknown")
+        if self.intermediate is None:
+            self.remember(item.message)
+            self.intermediate = item
 
     def subscribe(self, page):
         subscribe = self.observe(page)
@@ -490,6 +516,7 @@ class SubmissionReview:
                     self.before = frozenset(ids)
                     return result.arm() is True
 
+                result.on_message = self.record_message
                 read.arm = arm
                 yield read
 
@@ -498,6 +525,7 @@ class SubmissionReview:
     def fresh(self, trace):
         from muse_composer import Trace
         return (self.before is not None and isinstance(trace, Trace)
+                and (self.intermediate is None or self.intermediate.message == trace.message)
                 and (trace.matches("image") or trace.matches("video"))
                 and len({trace.message, trace.execution, trace.job}) == 3
                 and self.before.isdisjoint((trace.message, trace.execution, trace.job, trace.delegate)))

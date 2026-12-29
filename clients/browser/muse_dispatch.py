@@ -57,6 +57,10 @@ def _save_receipt(owner, media, binding, message, proof, trace):
     """Publish once before acknowledging the sender. No prompt or identity on disk."""
     path = _receipt_file(owner, media, binding)
     payload = _receipt_bytes(media, binding, message, proof, trace)
+    _publish_once(path, payload)
+
+
+def _publish_once(path, payload):
     temp = NamedTemporaryFile(dir=path.parent, prefix=".receipt-", delete=False)
     try:
         with temp as out:
@@ -66,6 +70,40 @@ def _save_receipt(owner, media, binding, message, proof, trace):
         os.link(temp.name, path)
     finally:
         os.unlink(temp.name)
+
+
+def _pending_bytes(media, binding, message, proof, message_id):
+    from muse_composer import _UUID
+    if (not isinstance(proof, str) or not re.fullmatch("[a-f0-9]{64}", proof)
+            or not isinstance(message_id, str) or not _UUID.fullmatch(message_id)):
+        raise ComposerStopped("invalid_receipt")
+    material = json.dumps(["muse-pending-message-v1", media, binding, message, message_id],
+                          sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    tag = hmac.digest(bytes.fromhex(proof), material, "sha256").hex()
+    return json.dumps([message_id, tag], separators=(",", ":")).encode("ascii")
+
+
+def stored_message(owner, task, message, proof):
+    """A restart hint only. Never substitute this for a full submission trace."""
+    try:
+        binding = task.binding()
+        path = _receipt_file(owner, task.media, binding).with_suffix(".pending")
+        if path.is_symlink() or not path.is_file():
+            raise ValueError
+        with path.open("rb") as stream:
+            data = stream.read(257)
+        if len(data) > 256:
+            raise ValueError
+        message_id, _ = json.loads(data)
+        if not hmac.compare_digest(data, _pending_bytes(task.media, binding, message, proof, message_id)):
+            raise ValueError
+        return message_id
+    except Exception:
+        raise ComposerStopped("message_unavailable") from None
+
+
+def _attempted(path):
+    return any(p.is_symlink() or p.exists() for p in (path, path.with_suffix(".pending")))
 
 
 def stored_trace(owner, task, message, proof, *, expected_job=None):
@@ -222,7 +260,7 @@ def serve_submission(owner, source, sink, *, load, observe):
 
     task = reload_task()
     path = _receipt_file(owner, media, task.binding())
-    if path.is_symlink() or path.exists():
+    if _attempted(path):
         raise ComposerStopped("already_attempted")
     from muse_response import SubmissionReview
     # Use the same immutable input for observation and the composer. The
@@ -342,9 +380,15 @@ def dispatch_task(owner, task, *, reload_task, render, observe, stream,
         # A previous sender may have lost the ledger acknowledgement.
         # A matching key can only be inspected, never clicked again.
         path = _receipt_file(owner, task.media, binding)
-        return (not path.is_symlink() and not path.exists()
+        return (not _attempted(path)
                 and media == task.media and text == message and items == files
                 and stream.exchange([proof, "claim", digest, *expected]) is True)
+
+    if review is not None:
+        def remember(message_id):
+            path = _receipt_file(owner, task.media, binding).with_suffix(".pending")
+            _publish_once(path, _pending_bytes(task.media, binding, message, proof, message_id))
+        review.remember = remember
 
     def pin(trace):
         # Keep the independent response even if page verification is interrupted.

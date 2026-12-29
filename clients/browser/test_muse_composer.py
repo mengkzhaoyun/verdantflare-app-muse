@@ -288,7 +288,7 @@ class BrowserSenderTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate("submissions"), 1)
         self.assertFalse(self.pinned)
 
-    def socket_sender(self, replies):
+    def socket_sender(self, replies, *, intermediate=None):
         from muse_response import SocketResponses
         observer = SocketResponses(self.page, lambda url: url == "wss://muse.ai/offline")
 
@@ -309,10 +309,79 @@ class BrowserSenderTests(unittest.TestCase):
         self.page.expose_function("offlineFrames", frames)
         self.page.evaluate("""send.addEventListener('click',
           () => offlineFrames('request-1:' + field.value), true)""")
-        return self.sender(lambda: observer.observe(
-            lambda frame: "request-1" if frame == "request-1:test" else None,
-            lambda frame, ticket: self.receipt if frame == ticket + ":job" else None,
-            timeout=600))
+        from muse_response import SubmissionReview, MessageReceipt
+
+        def decode(frame, ticket):
+            if frame.startswith(ticket + ":message:"):
+                return MessageReceipt(frame.split(":")[-1])
+            return self.receipt if frame == ticket + ":job" else None
+
+        def subscribe():
+            return observer.observe(lambda frame: "request-1" if frame == "request-1:test" else None,
+                                    decode, timeout=600)
+        if intermediate is None:
+            return self.sender(subscribe)
+        review = SubmissionReview(lambda _: subscribe)
+        review.remember = intermediate.append
+        return self.sender(review.subscribe(self.page))
+
+    def test_http_first_message_only(self):
+        from muse_response import MessageReceipt, SubmissionReview, observe_submission
+        self.page.evaluate("send.addEventListener('click',()=>fetch('/',{method:'POST',body:'test'}))")
+        partial = []
+        review = SubmissionReview(lambda page: lambda: observe_submission(
+            page, lambda req: req.post_data == "test", lambda res: MessageReceipt(self.receipt.message), 2000))
+        review.remember = partial.append
+        with self.assertRaises(AcceptanceUnknown):
+            self.sender(review.subscribe(self.page)).send_once("test")
+        self.assertEqual(partial, [self.receipt.message])
+        self.assertFalse(self.pinned)
+
+    def test_conflicting_partial_messages(self):
+        partial = []
+        sender = self.socket_sender(["request-1:message:" + self.receipt.message,
+                                     "request-1:message:" + self.receipt.execution, "request-1:job"],
+                                    intermediate=partial)
+        with self.assertRaises(AcceptanceUnknown):
+            sender.send_once("test")
+        self.assertEqual(partial, [self.receipt.message])
+        self.assertFalse(self.pinned)
+
+    def test_preexisting_message_is_never_retained(self):
+        partial = []
+        self.page.evaluate("id=>{document.body.dataset.messageId=id}", self.receipt.message)
+        sender = self.socket_sender(["request-1:message:" + self.receipt.message, "request-1:job"],
+                                    intermediate=partial)
+        with self.assertRaises(AcceptanceUnknown):
+            sender.send_once("test")
+        self.assertEqual(partial, [])
+        self.assertFalse(self.pinned)
+
+    def test_progressive_same_message(self):
+        partial = []
+        event = "request-1:message:" + self.receipt.message
+        sender = self.socket_sender(["older:message:bad", event, event, "request-1:job"], intermediate=partial)
+        self.assertEqual(sender.send_once("test"), self.receipt)
+        self.assertEqual(partial, [self.receipt.message])
+        self.assertEqual(self.pinned, [self.receipt])
+
+    def test_message_alone_never_confirms(self):
+        partial = []
+        sender = self.socket_sender(["request-1:message:" + self.receipt.message], intermediate=partial)
+        with self.assertRaises(AcceptanceUnknown):
+            sender.send_once("test")
+        self.assertEqual(partial, [self.receipt.message])
+        self.assertFalse(self.pinned)
+        self.assertEqual(self.page.evaluate("submissions"), 1)
+
+    def test_changed_message_never_confirms(self):
+        partial = []
+        sender = self.socket_sender(["request-1:message:" + self.receipt.execution, "request-1:job"],
+                                    intermediate=partial)
+        with self.assertRaises(AcceptanceUnknown):
+            sender.send_once("test")
+        self.assertEqual(partial, [self.receipt.execution])
+        self.assertFalse(self.pinned)
 
     def test_socket_filter_drops_queries_and_requires_exact_origin_and_path(self):
         from muse_response import SocketResponses
